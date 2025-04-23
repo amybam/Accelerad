@@ -3,8 +3,8 @@
  * Massachusetts Institute of Technology
  */
 
-#ifndef ACCELERAD
-/* Compiler setting to use OptiX ray tracing */
+#if !defined(ACCELERAD) && !defined(ACCELERAD_NO_OPTIX)
+/* Compiler setting to use OptiX ray tracing (suppress with -DACCELERAD_NO_OPTIX for a CPU-only build) */
 #define ACCELERAD
 /* Compiler setting to allow real-time progressive OptiX ray tracing */
 #if defined(HAS_QT) && defined(HAS_QWT)

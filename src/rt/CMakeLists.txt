@@ -106,6 +106,9 @@ endif()
 add_library(raycalls raycalls.c ${rayp_SOURCES} rayfifo.c)
 
 # NLJ addition
+if(NOT OptiX_USE)
+  add_definitions(-DACCELERAD_NO_OPTIX)
+endif()
 if(OptiX_USE)
   # This enforces a particular version of CMake that we require to process the script files
   # properly.
