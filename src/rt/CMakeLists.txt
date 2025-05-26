@@ -29,8 +29,23 @@ macro(ENSURE_NVCC_FLAG flag)
   endif()
 endmacro()
 
-# NLJ addition: OPTIX compiler flag
-option(OptiX_USE "Include the option to use OptiX when compiling." ON)
+# GPU backend selection.
+#   OPTIX9: OptiX 7+ API (developed with OptiX SDK 9.0 and CUDA 13.2). Runs on current drivers.
+#   OPTIX6: the original OptiX 6 code. NVIDIA removed OptiX 6 support from drivers R590 and later.
+#   NONE:   CPU only.
+set(ACCELERAD_GPU "OPTIX9" CACHE STRING "GPU backend: OPTIX9, OPTIX6 (legacy, needs driver R580 or older) or NONE")
+set_property(CACHE ACCELERAD_GPU PROPERTY STRINGS OPTIX9 OPTIX6 NONE)
+if(DEFINED OptiX_USE AND NOT OptiX_USE) # backwards compatibility: -DOptiX_USE=OFF means CPU only
+  set(ACCELERAD_GPU "NONE" CACHE STRING "GPU backend: OPTIX9, OPTIX6 (legacy, needs driver R580 or older) or NONE" FORCE)
+endif()
+if(ACCELERAD_GPU STREQUAL "OPTIX6")
+  set(OptiX_USE ON)
+elseif(ACCELERAD_GPU STREQUAL "OPTIX9" OR ACCELERAD_GPU STREQUAL "NONE")
+  set(OptiX_USE OFF)
+else()
+  message(FATAL_ERROR "ACCELERAD_GPU must be OPTIX9, OPTIX6 or NONE (got '${ACCELERAD_GPU}')")
+endif()
+message(STATUS "Accelerad GPU backend: ${ACCELERAD_GPU}")
 
 add_library(radiance
   "${VERSION_FILE}"
@@ -105,10 +120,69 @@ endif()
 
 add_library(raycalls raycalls.c ${rayp_SOURCES} rayfifo.c)
 
-# NLJ addition
-if(NOT OptiX_USE)
+if(ACCELERAD_GPU STREQUAL "NONE")
   add_definitions(-DACCELERAD_NO_OPTIX)
 endif()
+
+# OptiX 7+ backend (src/rt/optix9)
+if(ACCELERAD_GPU STREQUAL "OPTIX9")
+  find_package(CUDAToolkit REQUIRED)
+  if(WIN32)
+    set(OptiX9_INSTALL_DIR "C:/ProgramData/NVIDIA Corporation/OptiX SDK 9.0.0" CACHE PATH "Path to the OptiX 7+ SDK.")
+  else()
+    set(OptiX9_INSTALL_DIR "$ENV{HOME}/NVIDIA-OptiX-SDK-9.0.0-linux64-x86_64" CACHE PATH "Path to the OptiX 7+ SDK.")
+  endif()
+  find_path(OptiX9_INCLUDE optix.h PATHS "${OptiX9_INSTALL_DIR}/include" NO_DEFAULT_PATH)
+  if(NOT OptiX9_INCLUDE)
+    message(FATAL_ERROR "OptiX SDK headers not found in ${OptiX9_INSTALL_DIR}/include; set OptiX9_INSTALL_DIR.")
+  endif()
+  # OptiX-IR is compiled for a virtual architecture and JIT-compiled by the driver for the actual GPU.
+  set(ACCELERAD_CUDA_ARCH "sm_75" CACHE STRING "Lowest GPU architecture to support (OptiX-IR target).")
+
+  set(OX9_DIR "${CMAKE_CURRENT_SOURCE_DIR}/optix9")
+  set(OX9_DEVICE_HEADERS "${OX9_DIR}/ox9_params.h" "${OX9_DIR}/ox9_device.h")
+  set(OX9_DEVICE_SOURCES
+    ox9_rtrace.cu
+  )
+  set(OX9_IR_FILES)
+  foreach(cu ${OX9_DEVICE_SOURCES})
+    get_filename_component(ir_name "${cu}" NAME_WE)
+    set(ir_file "${CMAKE_BINARY_DIR}/lib/${ir_name}.optixir")
+    add_custom_command(OUTPUT "${ir_file}"
+      COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/lib"
+      COMMAND "${CUDAToolkit_NVCC_EXECUTABLE}" -optix-ir "-arch=${ACCELERAD_CUDA_ARCH}" --use_fast_math -lineinfo
+              -ccbin "${CMAKE_CXX_COMPILER}" "-I${OptiX9_INCLUDE}" "-I${OX9_DIR}"
+              -o "${ir_file}" "${OX9_DIR}/${cu}"
+      DEPENDS "${OX9_DIR}/${cu}" ${OX9_DEVICE_HEADERS}
+      COMMENT "Compiling OptiX-IR ${ir_name}.optixir"
+      VERBATIM
+    )
+    list(APPEND OX9_IR_FILES "${ir_file}")
+  endforeach()
+  add_custom_target(accelerad_optixir ALL DEPENDS ${OX9_IR_FILES})
+
+  set(ACCELERAD_LIBRARY accelerad)
+  add_library(${ACCELERAD_LIBRARY} optix9/ox9_context.c optix9/ox9_util.c optix9/ox9.h optix9/ox9_params.h)
+  target_include_directories(${ACCELERAD_LIBRARY} PUBLIC "${OptiX9_INCLUDE}" "${OX9_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_link_libraries(${ACCELERAD_LIBRARY} PUBLIC CUDA::cudart_static)
+  if(MSVC)
+    # cudart_static pulls in the static CRT; Radiance uses the DLL CRT. Don't mix them.
+    target_link_options(${ACCELERAD_LIBRARY} INTERFACE /NODEFAULTLIB:LIBCMT)
+  endif()
+  if(WIN32)
+    target_link_libraries(${ACCELERAD_LIBRARY} PUBLIC advapi32) # optix_stubs.h reads the registry
+  else()
+    target_link_libraries(${ACCELERAD_LIBRARY} PUBLIC ${CMAKE_DL_LIBS})
+  endif()
+  add_dependencies(${ACCELERAD_LIBRARY} accelerad_optixir)
+
+  set(ACCELERAD_rtrace_files optix9/ox9_rtrace.c)
+  set(ACCELERAD_rpict_files optix9/ox9_rpict.c)
+  set(ACCELERAD_rcontrib_files optix9/ox9_rcontrib.c)
+  set(ACCELERAD_rvu_files) # rvu has no OptiX 9 port; it is built CPU-only below
+endif()
+
+# Legacy OptiX 6 backend (NLJ addition)
 if(OptiX_USE)
   # This enforces a particular version of CMake that we require to process the script files
   # properly.
@@ -325,6 +399,9 @@ if(NOT BUILD_HEADLESS)
       ${X11_SOURCES}
     )
     target_link_libraries(rvu ${ACCELERAD_LIBRARY} ${optix_LIBRARY} ${CUDA_CUDART_LIBRARY} raycalls radiance rtrad ${X11_LIBRARIES})
+    if(ACCELERAD_GPU STREQUAL "OPTIX9")
+      target_compile_definitions(rvu PRIVATE ACCELERAD_NO_OPTIX) # not ported; untested
+    endif()
     list(APPEND targets_to_install rvu)
 
     # only link to rvu-qt-lib if qt is found
