@@ -1,0 +1,1163 @@
+/*
+ *  ox9_radiance.cuh - Radiance's ray evaluation on the GPU (OptiX 7+).
+ *
+ *  A port of the CPU code paths that rtrace uses without an ambient
+ *  calculation (-ab 0): raytrace.c (rayorigin, raytrans, rayshade),
+ *  source.c (direct, sourcehit, m_light), srcsamp.c (nextssamp and source
+ *  partitioning), normal.c (m_normal, dirnorm, gaussamp), glass.c,
+ *  m_mirror.c, and the sky functions of skybright.cal and perezlum.cal.
+ *
+ *  Radiance evaluates a ray tree recursively. Every value in that tree is a
+ *  sum of child values times coefficients, so here the tree is walked with
+ *  an explicit stack: each pending ray carries the product of coefficients
+ *  from the root (its contribution weight), and light found anywhere is
+ *  added to the root's value directly. Shadow rays are ordinary entries on
+ *  the same stack, so OptiX never recurses (trace depth 1).
+ *
+ *  Differences from the CPU, by design:
+ *  - All shadow rays are tested (as with -dt 0); the CPU skips some below
+ *    the -dt threshold and estimates them from hit statistics.
+ *  - Random numbers (specular sampling, -dj jitter, Russian roulette) come
+ *    from a per-ray PCG generator, not Radiance's urand() sequences.
+ *  - Arithmetic is single precision except where noted.
+ */
+
+#pragma once
+
+#include "ox9_device.h"
+
+#define OX9_FTINY	1e-6f
+#define OX9_FHUGE	1e10f
+#define OX9_PI		3.14159265358979323846f
+#define OX9_MAXSPART	64
+#define OX9_STACK	64		/* pending rays per launch index */
+#define OX9_MAXSAMP	8		/* specular samples taken from one surface (-ss > 1.5) */
+
+/* Radiance object and material types (common/otypes.h) */
+#define OX9_OBJ_FACE		0
+#define OX9_OBJ_CONE		1
+#define OX9_OBJ_SPHERE		2
+#define OX9_OBJ_RING		4
+#define OX9_OBJ_CYLINDER	5
+#define OX9_OBJ_CUP			7
+#define OX9_OBJ_BUBBLE		8
+#define OX9_OBJ_TUBE		9
+#define OX9_MAT_PLASTIC		12
+#define OX9_MAT_METAL		13
+#define OX9_MAT_GLASS		14
+#define OX9_MAT_TRANS		15
+#define OX9_MAT_GLOW		27
+#define OX9_MAT_LIGHT		29
+#define OX9_MAT_ILLUM		30
+#define OX9_MAT_SPOT		31
+#define OX9_MAT_MIRROR		33
+
+/* Source flags (rt/source.h) */
+#define OX9_SDISTANT	01
+#define OX9_SSKIP		02
+#define OX9_SPROX		04
+#define OX9_SSPOT		010
+#define OX9_SVIRTUAL	020
+#define OX9_SFLAT		040
+#define OX9_SCIR		0100
+#define OX9_SCYL		0200
+#define OX9_SFOLLOW		0400
+#define OX9_STRANSILLUM	0x10000	/* added by the host: transillum() of the source material */
+
+#define OX9_SU	0
+#define OX9_SV	1
+#define OX9_SW	2
+
+/* ---- Small vector helpers ---- */
+
+static __forceinline__ __device__ float3 f3(float a, float b, float c) { return make_float3(a, b, c); }
+static __forceinline__ __device__ float3 f3(float a) { return make_float3(a, a, a); }
+static __forceinline__ __device__ float3 operator+(float3 a, float3 b) { return f3(a.x + b.x, a.y + b.y, a.z + b.z); }
+static __forceinline__ __device__ float3 operator-(float3 a, float3 b) { return f3(a.x - b.x, a.y - b.y, a.z - b.z); }
+static __forceinline__ __device__ float3 operator-(float3 a) { return f3(-a.x, -a.y, -a.z); }
+static __forceinline__ __device__ float3 operator*(float3 a, float3 b) { return f3(a.x * b.x, a.y * b.y, a.z * b.z); }
+static __forceinline__ __device__ float3 operator*(float3 a, float s) { return f3(a.x * s, a.y * s, a.z * s); }
+static __forceinline__ __device__ float3 operator*(float s, float3 a) { return f3(a.x * s, a.y * s, a.z * s); }
+static __forceinline__ __device__ void operator+=(float3 &a, float3 b) { a.x += b.x; a.y += b.y; a.z += b.z; }
+static __forceinline__ __device__ float dot(float3 a, float3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static __forceinline__ __device__ float3 cross(float3 a, float3 b)
+{
+	return f3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+}
+static __forceinline__ __device__ float length(float3 a) { return sqrtf(dot(a, a)); }
+/* normalize() returning the original length, like Radiance's */
+static __forceinline__ __device__ float normalizeLen(float3 &a)
+{
+	const float len = length(a);
+	if (len > 0.0f) a = a * (1.0f / len);
+	return len;
+}
+static __forceinline__ __device__ float intens(float3 c) { return fmaxf(c.x, fmaxf(c.y, c.z)); }
+static __forceinline__ __device__ float comp(float3 c, int i) { return i == 0 ? c.x : i == 1 ? c.y : c.z; }
+static __forceinline__ __device__ float3 fromArray(const float *a) { return f3(a[0], a[1], a[2]); }
+
+/* ---- Random numbers ---- */
+
+struct Ox9Rng {
+	unsigned long long state;
+	__device__ void init(unsigned int seq, unsigned int seed)
+	{
+		state = 0ull;
+		next();
+		state += 0x853c49e6748fea9bull ^ ((unsigned long long)seed << 32) ^ seq;
+		next();
+	}
+	__device__ unsigned int next()
+	{
+		const unsigned long long old = state;
+		state = old * 6364136223846793005ull + 1442695040888963407ull;
+		const unsigned int xorshifted = (unsigned int)(((old >> 18u) ^ old) >> 27u);
+		const unsigned int rot = (unsigned int)(old >> 59u);
+		return (xorshifted >> rot) | (xorshifted << ((-(int)rot) & 31));
+	}
+	__device__ float uniform() { return (next() >> 8) * (1.0f / 16777216.0f); }	/* [0,1) */
+};
+
+/* ---- Rays and hits ---- */
+
+/* A pending ray: the parts of Radiance's RAY the evaluation needs. */
+struct Ox9Ray {
+	float3 org, dir;
+	float3 coef;	/* product of coefficients from the root ray */
+	float weight;	/* rweight */
+	float rmax;		/* maximum distance, 0 for none */
+	float dist;		/* summed rot of the ancestors (raydist(r, PRIMARY) minus rot) */
+	int crtype;		/* cumulative ray type */
+	int rlvl;		/* reflection level */
+	int rsrc;		/* source aimed at, -1 for none */
+	int lengthen;	/* add this ray's distance to the root's effective length */
+};
+
+/* Closest hit filled in by the hit programs. */
+struct Ox9Hit {
+	float t;
+	int obj;		/* index into params.objects, -1 for a miss */
+	float3 n;		/* unit surface normal as Radiance orients it */
+};
+
+/* The surface being shaded (the hit fields of Radiance's RAY). */
+struct Ox9Surf {
+	float3 rop;		/* hit point */
+	float3 ron;		/* normal, flipped to face the ray when a material asks */
+	float rod;		/* -DOT(rdir, ron) */
+	float rot;		/* distance */
+	int obj;		/* object index, -1 for a distant source */
+	int flat;		/* isflat(ro->otype) */
+};
+
+struct Ox9Tracer {
+	Ox9Ray stack[OX9_STACK];
+	int sp;
+	float3 value;		/* root ray value (rcol) */
+	float length;		/* root effective length (rxt) */
+	unsigned int traced;
+	Ox9Rng rng;
+	bool overflow;
+};
+
+/* ---- Tracing ---- */
+
+static __forceinline__ __device__ bool ox9TraceClosest(const float3 &org, const float3 &dir, float tmax, Ox9Hit &hit)
+{
+	hit.obj = -1;
+	hit.t = tmax;
+	if (!params.top)
+		return false;
+	unsigned int p0, p1;
+	ox9PackPointer(&hit, p0, p1);
+	optixTrace(params.top, org, dir, ox9RayStart(org), tmax, 0.0f, OptixVisibilityMask(255),
+		OPTIX_RAY_FLAG_DISABLE_ANYHIT, OX9_RAY_RADIANCE, OX9_RAY_TYPE_COUNT, OX9_RAY_RADIANCE, p0, p1);
+	return hit.obj >= 0;
+}
+
+/* ---- Spawning rays (rayorigin) ---- */
+
+/* Fill child c from parent p as rayorigin(c, rt, p, rc) does. rc may be NULL.
+ * Returns false when Radiance would not spawn the ray. */
+static __device__ bool ox9Spawn(Ox9Tracer &T, const Ox9Ray &p, const Ox9Surf &s, int rt, const float3 *rc, Ox9Ray &c)
+{
+	float rw = 1.0f;
+	c.coef = p.coef;
+	float3 rcoef = f3(1.0f);
+	if (rc) {
+		rw = fminf(intens(*rc), 1.0f);
+		rcoef = *rc;
+	}
+	c.org = s.rop;
+	c.rlvl = p.rlvl;
+	if (rt & OX9_RAYREFL) {
+		c.rlvl++;
+		c.rsrc = -1;
+		c.rmax = 0.0f;
+	} else {
+		c.rsrc = p.rsrc;
+		c.rmax = p.rmax <= OX9_FTINY ? 0.0f : p.rmax - s.rot;
+	}
+	c.crtype = p.crtype | rt;
+	c.weight = p.weight * rw;
+	c.dist = p.dist + s.rot;
+	c.lengthen = 0;
+	if (c.weight <= 0.0f)
+		return false;
+	if (!(c.crtype & OX9_SHADOW)) {
+		if ((params.maxdepth <= 0) & (rc != NULL)) {	/* Russian roulette */
+			if ((params.maxdepth < 0) & (c.rlvl > -params.maxdepth))
+				return false;
+			if (c.weight < params.minweight) {
+				if (T.rng.uniform() > c.weight / params.minweight)
+					return false;
+				rcoef = rcoef * (params.minweight / c.weight);
+				c.weight = params.minweight;
+			}
+		} else if (!((c.weight >= params.minweight) & (c.rlvl <= abs(params.maxdepth))))
+			return false;
+	}
+	c.coef = c.coef * rcoef;
+	return true;
+}
+
+static __forceinline__ __device__ void ox9Push(Ox9Tracer &T, const Ox9Ray &r)
+{
+	if (T.sp < OX9_STACK)
+		T.stack[T.sp++] = r;
+	else
+		T.overflow = true;
+}
+
+/* raytrans(): continue the ray through the surface unchanged. */
+static __device__ void ox9RayTrans(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf &s)
+{
+	Ox9Ray c;
+	if (ox9Spawn(T, r, s, OX9_TRANS, NULL, c)) {
+		c.dir = r.dir;
+		c.lengthen = r.lengthen;
+		ox9Push(T, c);
+	}
+}
+
+static __forceinline__ __device__ void ox9Flip(Ox9Surf &s)
+{
+	s.rod = -s.rod;
+	s.ron = -s.ron;
+}
+
+/* ---- Pattern functions ---- */
+
+/* brightfunc patterns of the sky generators, evaluated at a ray direction. */
+static __device__ float3 ox9Function(int index, const float3 &rdir)
+{
+	if (index < 0)
+		return f3(1.0f);
+	const Ox9Function &f = params.functions[index];
+	const float *m = f.xform;
+	float3 d = f3(m[0] * rdir.x + m[1] * rdir.y + m[2] * rdir.z,
+		m[3] * rdir.x + m[4] * rdir.y + m[5] * rdir.z,
+		m[6] * rdir.x + m[7] * rdir.y + m[8] * rdir.z);
+	normalizeLen(d);
+	float sky;
+	float ground;
+	if (f.type == OX9_F_SKYBRIGHT) {
+		/* skybright.cal: A1 type, A2 zenith, A3 ground, A4 factor, A5-A7 sun */
+		const float3 sun = f3(f.arg[4], f.arg[5], f.arg[6]);
+		const float cosgamma = 0.999999f * dot(d, sun);
+		const float gamma = acosf(cosgamma);
+		const int type = (int)f.arg[0];
+		sky = f.arg[1];
+		if (type == 1) {	/* CIE clear */
+			sky *= (0.91f + 10.0f * expf(-3.0f * gamma) + 0.45f * cosgamma * cosgamma) / f.arg[3];
+			if (d.z > 0.01f)
+				sky *= 1.0f - expf(-0.32f / d.z);
+		} else if (type == 2) {	/* CIE overcast */
+			sky *= (1.0f + 2.0f * d.z) / 3.0f;
+		} else if (type == 4) {	/* CIE intermediate */
+			const float zt = acosf(sun.z);
+			const float eta = acosf(d.z);
+			sky *= ((1.35f * sinf(5.631f - 3.59f * eta) + 3.12f) * sinf(4.396f - 2.6f * zt) + 6.37f - eta) / 2.326f *
+				expf(gamma * -0.563f * ((2.629f - eta) * (1.562f - zt) + 0.812f)) / f.arg[3];
+		}	/* 3: uniform */
+		ground = f.arg[2];
+	} else if (f.type == OX9_F_PEREZLUM) {
+		/* perezlum.cal: A1 diffuse, A2 ground, A3-A7 coefficients, A8-A10 sun */
+		const float3 sun = f3(f.arg[7], f.arg[8], f.arg[9]);
+		const float cosgamma = 0.999999f * dot(d, sun);
+		const float gamma = acosf(cosgamma);
+		const float dz = fmaxf(d.z, 0.01f);
+		sky = f.arg[0] * (1.0f + f.arg[2] * expf(f.arg[3] / dz)) *
+			(1.0f + f.arg[4] * expf(f.arg[5] * gamma) + f.arg[6] * cosgamma * cosgamma);
+		ground = f.arg[1];
+	} else
+		return f3(1.0f);
+	/* wmean((Dz+1.01)^10, sky, (Dz+1.01)^-10, ground) */
+	const float a = powf(d.z + 1.01f, 10.0f);
+	const float b = powf(d.z + 1.01f, -10.0f);
+	return f3((a * sky + b * ground) / (a + b));
+}
+
+/* ---- Light sources ---- */
+
+/* spotout(): is the ray outside the spot's cone? */
+static __device__ bool ox9SpotOut(const float3 &rorg, const float3 &rdir, const float3 &aim, float siz, float flen)
+{
+	if (flen < -OX9_FTINY) {	/* distant source */
+		const float3 vd = aim - rorg;
+		float d = dot(rdir, vd);
+		d = dot(vd, vd) - d * d;
+		return OX9_PI * d > siz;
+	}
+	return siz < 2.0f * OX9_PI * (1.0f + dot(aim, rdir));
+}
+
+/* sourcehit(): which distant source does an escaping ray see? -1 for none. */
+static __device__ int ox9SourceHit(const Ox9Ray &r)
+{
+	int first, last;
+	if (r.rsrc >= 0)
+		first = last = r.rsrc;
+	else {
+		first = 0;
+		last = params.source_count - 1;
+	}
+	int glowsrc = -1, transrc = -1;
+	for (int i = first; i <= last; i++) {
+		const Ox9Source &s = params.sources[i];
+		if ((s.sflags & (OX9_SDISTANT | OX9_SVIRTUAL)) != OX9_SDISTANT)
+			continue;
+		/* within the source's solid angle? (double: 1 - cos is tiny for the sun) */
+		const double c = (double)s.sloc.x * r.dir.x + (double)s.sloc.y * r.dir.y + (double)s.sloc.z * r.dir.z;
+		if (2.0 * 3.14159265358979323846 * (1.0 - c) > (double)s.ss2)
+			continue;
+		if (first == last)
+			return i;
+		if (s.sflags & OX9_SSKIP) {
+			if (glowsrc < 0)
+				glowsrc = i;
+			continue;
+		}
+		if (s.sflags & OX9_STRANSILLUM) {
+			if (transrc < 0)
+				transrc = i;
+			continue;
+		}
+		return i;
+	}
+	if (transrc >= 0 && (r.crtype & (OX9_AMBIENT | OX9_SPECULAR)))
+		return -1;	/* avoid overcounting */
+	return glowsrc;
+}
+
+/* ---- Material shading ---- */
+
+static __device__ void ox9RunShadow(Ox9Tracer &T, int base);
+
+/* m_light(): light, illum, glow and spotlight. */
+/* Returns the alternate material to shade with instead, or -1 when done. */
+static __device__ int ox9ShadeLight(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m)
+{
+	const bool shadow = r.crtype & OX9_SHADOW;
+	const bool glowlimit = m.type == OX9_MAT_GLOW && m.arg[3] >= -OX9_FTINY;
+						/* check for over-counting (badcomponent) */
+	if ((r.crtype & (OX9_AMBIENT | OX9_SPECULAR)) &&
+			!(shadow || s.rod < 0.0f || (glowlimit && s.rot > m.arg[3])))
+		return -1;
+	const Ox9Source *src = r.rsrc >= 0 ? &params.sources[r.rsrc] : NULL;
+	const bool aimed_here = src && (s.obj < 0 || src->obj == s.obj);	/* misses only see the aimed source */
+						/* wrongsource */
+	if (src && !aimed_here) {
+		const bool illumblock = !(src->sflags & OX9_SVIRTUAL) && s.rod > 0.0f && src->weak;
+		if (m.type != OX9_MAT_ILLUM || illumblock)
+			return -1;
+	}
+						/* check for passed illum */
+	if (m.type == OX9_MAT_ILLUM && (!src || !aimed_here || (src->sflags & OX9_SVIRTUAL))) {
+		if (m.alt >= 0)
+			return m.alt;
+		ox9RayTrans(T, r, s);
+		return -1;
+	}
+						/* check for invisibility (srcignore) */
+	if (!(params.directvis || shadow || (glowlimit && r.dist + s.rot > m.arg[3])))
+		return -1;
+	if (s.rod < 0.0f)	/* behind */
+		return -1;
+	if (m.type == OX9_MAT_SPOT &&
+			ox9SpotOut(r.org, r.dir, f3(m.arg[4], m.arg[5], m.arg[6]), m.arg[7], m.arg[8]))
+		return -1;
+	T.value += r.coef * f3(m.arg[0], m.arg[1], m.arg[2]) * ox9Function(m.func, r.dir);
+	return -1;
+}
+
+/* Normal-material data (NORMDAT in normal.c) */
+#define OX9_SP_REFL	01
+#define OX9_SP_TRAN	02
+#define OX9_SP_PURE	04
+#define OX9_SP_FLAT	010
+#define OX9_SP_RBLT	020
+#define OX9_SP_TBLT	040
+
+struct Ox9NormDat {
+	int type;
+	int specfl;
+	float3 mcolor, scolor;
+	float3 vrefl, prdir;
+	float alpha2;
+	float rdiff, rspec;
+	float trans, tdiff, tspec;
+	float3 pnorm;
+	float pdot;
+	float fest;		/* Fresnel estimate */
+};
+
+#define OX9_FRESNE(ci)	(expf(-5.85f * (ci)) - 0.00287989916f)
+#define OX9_FRESTHRESH	0.017999f
+
+/* dirnorm(): coefficient of a source sample (direction ldir, solid angle omega). */
+static __device__ float3 ox9DirNorm(const Ox9NormDat &np, const float3 &rdir, const float3 &ldir, float omega)
+{
+	float3 cval = f3(0.0f);
+	const float ldot = dot(np.pnorm, ldir);
+	if (ldot < 0.0f ? np.trans <= OX9_FTINY : np.trans >= 1.0f - OX9_FTINY)
+		return cval;	/* wrong side */
+	float lrdiff = np.rdiff, ltdiff = np.tdiff;
+	if ((np.specfl & OX9_SP_PURE) && np.rspec >= OX9_FRESTHRESH && ((lrdiff > OX9_FTINY) | (ltdiff > OX9_FTINY))) {
+		const float dtmp = 1.0f - OX9_FRESNE(fabsf(ldot));
+		lrdiff *= dtmp;
+		ltdiff *= dtmp;
+	}
+	if (ldot > OX9_FTINY && lrdiff > OX9_FTINY)
+		cval += np.mcolor * (ldot * omega * lrdiff * (1.0f / OX9_PI));
+	if (ldot < -OX9_FTINY && ltdiff > OX9_FTINY)
+		cval += np.mcolor * (-ldot * omega * ltdiff * (1.0f / OX9_PI));
+	if (ldot > OX9_FTINY && (np.specfl & (OX9_SP_REFL | OX9_SP_PURE)) == OX9_SP_REFL) {
+		float dtmp = np.alpha2;
+		if (np.specfl & OX9_SP_FLAT)
+			dtmp += omega * (0.25f / OX9_PI);
+		const float3 vtmp = ldir - rdir;	/* half vector */
+		float d2 = dot(vtmp, np.pnorm);
+		d2 *= d2;
+		const float d3 = dot(vtmp, vtmp);
+		const float d4 = (d3 - d2) / d2;
+		dtmp = expf(-d4 / dtmp) * d3 / (OX9_PI * d2 * d2 * dtmp);
+		if (dtmp > OX9_FTINY)
+			cval += np.scolor * (dtmp * ldot * omega);
+	}
+	if (ldot < -OX9_FTINY && (np.specfl & (OX9_SP_TRAN | OX9_SP_PURE)) == OX9_SP_TRAN) {
+		float dtmp = np.alpha2 + omega * (1.0f / OX9_PI);
+		dtmp = expf((2.0f * dot(np.prdir, ldir) - 2.0f) / dtmp) / (OX9_PI * dtmp);
+		if (dtmp > OX9_FTINY)
+			cval += np.mcolor * (dtmp * np.tspec * omega * sqrtf(-ldot / np.pdot));
+	}
+	return cval;
+}
+
+/* A source partition: center and size in units of 1/MAXSPART (skipparts()). */
+struct Ox9Part {
+	int ct[3], sz[3];
+};
+
+/* Partition a source as flatpart(), cylpart() or nopart() would, calling
+ * leaf(part, np) for each leaf; np is the leaf count (si->np). */
+template <typename Leaf>
+static __device__ void ox9Partition(int sn, const Ox9Ray &r, const float3 &rorg, Leaf leaf)
+{
+	const Ox9Source &src = params.sources[sn];
+	int base = sn;
+	for (int guard = 0; (params.sources[base].sflags & OX9_SVIRTUAL) && guard < 64; guard++)
+		base = params.sources[base].next;
+	const int otype = params.sources[base].otype;
+
+	Ox9Part root = { { 0, 0, 0 }, { OX9_MAXSPART, OX9_MAXSPART, OX9_MAXSPART } };
+	if (params.srcsizerat <= OX9_FTINY ||
+			!(otype == OX9_OBJ_FACE || otype == OX9_OBJ_RING || otype == OX9_OBJ_CYLINDER)) {
+		leaf(root, 1);	/* nopart() */
+		return;
+	}
+
+	/* Each stack entry: integer partition plus world-space center and half axes. */
+	struct Node { Ox9Part p; float3 cent, u, v; float du2, dv2; int mp; };
+	Node stack[8];
+	int sp = 0;
+
+	if (otype == OX9_OBJ_CYLINDER) {	/* cylpart() */
+		const float rad2 = 1.365f * dot(src.ss[OX9_SV], src.ss[OX9_SV]);
+		const float3 v = rorg - src.sloc;
+		float dist2 = dot(v, src.ss[OX9_SU]);
+		float safedist2 = dot(src.ss[OX9_SU], src.ss[OX9_SU]);
+		dist2 *= dist2 / safedist2;
+		const float dist2cent = dot(v, v);
+		dist2 = dist2cent - dist2;
+		if (dist2 <= rad2)
+			return;	/* inside extended cylinder: np = 0 */
+		safedist2 *= 4.0f * r.weight * r.weight / (params.srcsizerat * params.srcsizerat);
+		if (dist2 <= 4.0f * rad2 || dist2cent >= safedist2) {
+			leaf(root, 1);
+			return;
+		}
+		/* count leaves first (np), then visit them */
+		for (int pass = 0, np = 0; pass < 2; pass++) {
+			int count = 0;
+			sp = 0;
+			stack[sp++] = { root, src.sloc, src.ss[OX9_SU], f3(0.0f), safedist2, 0.0f, OX9_MAXSPART };
+			while (sp) {
+				Node n = stack[--sp];
+				const float3 dv = rorg - n.cent;
+				if (n.mp < 2 || dot(dv, dv) >= n.du2) {
+					if (pass) leaf(n.p, np); else count++;
+					continue;
+				}
+				Node lo = n, hi = n;
+				lo.u = hi.u = n.u * 0.5f;
+				lo.du2 = hi.du2 = n.du2 * 0.25f;
+				lo.mp = hi.mp = n.mp / 2;
+				lo.p.sz[OX9_SU] = hi.p.sz[OX9_SU] = n.p.sz[OX9_SU] >> 1;
+				lo.p.ct[OX9_SU] = n.p.ct[OX9_SU] - lo.p.sz[OX9_SU];
+				hi.p.ct[OX9_SU] = n.p.ct[OX9_SU] + hi.p.sz[OX9_SU];
+				lo.cent = n.cent - lo.u;
+				hi.cent = n.cent + hi.u;
+				stack[sp++] = hi;
+				stack[sp++] = lo;
+			}
+			np = count;
+		}
+		return;
+	}
+						/* flatpart() */
+	const float3 v = rorg - src.sloc;
+	if (dot(v, src.ss[OX9_SW]) <= 0.0f)
+		return;	/* behind source: np = 0 */
+	float dv2 = 2.0f * r.weight / params.srcsizerat;
+	dv2 *= dv2;
+	const float du2 = dv2 * dot(src.ss[OX9_SU], src.ss[OX9_SU]);
+	dv2 *= dot(src.ss[OX9_SV], src.ss[OX9_SV]);
+	for (int pass = 0, np = 0; pass < 2; pass++) {
+		int count = 0;
+		sp = 0;
+		stack[sp++] = { root, src.sloc, src.ss[OX9_SU], src.ss[OX9_SV], du2, dv2, OX9_MAXSPART };
+		while (sp) {
+			Node n = stack[--sp];
+			const float3 dv = rorg - n.cent;
+			const float d2 = dot(dv, dv);
+			if (n.mp < 2 || (d2 >= n.du2 && d2 >= n.dv2)) {
+				if (pass) leaf(n.p, np); else count++;
+				continue;
+			}
+			Node lo = n, hi = n;
+			lo.mp = hi.mp = n.mp / 2;
+			float3 newax;
+			int axis;
+			if (n.du2 > n.dv2) {	/* subdivide in U */
+				axis = OX9_SU;
+				newax = n.u * 0.5f;
+				lo.u = hi.u = newax;
+				lo.du2 = hi.du2 = n.du2 * 0.25f;
+			} else {				/* subdivide in V */
+				axis = OX9_SV;
+				newax = n.v * 0.5f;
+				lo.v = hi.v = newax;
+				lo.dv2 = hi.dv2 = n.dv2 * 0.25f;
+			}
+			lo.p.sz[axis] = hi.p.sz[axis] = n.p.sz[axis] >> 1;
+			lo.p.ct[axis] = n.p.ct[axis] - lo.p.sz[axis];
+			hi.p.ct[axis] = n.p.ct[axis] + hi.p.sz[axis];
+			lo.cent = n.cent - newax;
+			hi.cent = n.cent + newax;
+			stack[sp++] = hi;
+			stack[sp++] = lo;
+		}
+		np = count;
+	}
+}
+
+/* nextssamp() + srcray() for one partition: direction and solid angle of a
+ * sample, or false to skip it. */
+static __device__ bool ox9SourceSample(Ox9Tracer &T, int sn, const Ox9Part &part, int np,
+	const float3 &rorg, float3 &dir, float &dom)
+{
+	const Ox9Source &srcp = params.sources[sn];
+	float vpos[3];
+	if (params.dstrsrc > OX9_FTINY) {	/* jitter sample */
+		for (int i = 0; i < 3; i++)
+			vpos[i] = T.rng.uniform();
+		if (srcp.sflags & OX9_SFLAT)
+			vpos[OX9_SW] = 0.5f;
+		for (int i = 0; i < 3; i++)
+			vpos[i] = params.dstrsrc * (1.0f - 2.0f * vpos[i]) * (float)part.sz[i] * (1.0f / OX9_MAXSPART);
+	} else
+		vpos[0] = vpos[1] = vpos[2] = 0.0f;
+	for (int i = 0; i < 3; i++)
+		vpos[i] += part.ct[i] * (1.0f / OX9_MAXSPART);
+					/* avoid circular aiming failures */
+	if ((srcp.sflags & OX9_SCIR) && ((np > 1) | (params.dstrsrc > 0.7f))) {
+		float trim[3];
+		if (srcp.sflags & (OX9_SFLAT | OX9_SDISTANT)) {
+			const float d = 1.12837917f;
+			trim[OX9_SU] = d * sqrtf(1.0f - 0.5f * vpos[OX9_SV] * vpos[OX9_SV]);
+			trim[OX9_SV] = d * sqrtf(1.0f - 0.5f * vpos[OX9_SU] * vpos[OX9_SU]);
+			trim[OX9_SW] = 0.0f;
+		} else {
+			trim[OX9_SW] = trim[OX9_SU] = vpos[OX9_SU] * vpos[OX9_SU];
+			float d = vpos[OX9_SV] * vpos[OX9_SV];
+			if (d > trim[OX9_SW]) trim[OX9_SW] = d;
+			trim[OX9_SU] += d;
+			d = vpos[OX9_SW] * vpos[OX9_SW];
+			if (d > trim[OX9_SW]) trim[OX9_SW] = d;
+			trim[OX9_SU] += d;
+			if (trim[OX9_SU] > OX9_FTINY * OX9_FTINY) {
+				d = 1.0f / 0.7236f;
+				trim[OX9_SW] = trim[OX9_SV] = trim[OX9_SU] = d * sqrtf(trim[OX9_SW] / trim[OX9_SU]);
+			} else
+				trim[OX9_SW] = trim[OX9_SV] = trim[OX9_SU] = 0.0f;
+		}
+		for (int i = 0; i < 3; i++)
+			vpos[i] *= trim[i];
+	}
+					/* compute direction */
+	dir = srcp.sloc + srcp.ss[OX9_SU] * vpos[OX9_SU] + srcp.ss[OX9_SV] * vpos[OX9_SV] + srcp.ss[OX9_SW] * vpos[OX9_SW];
+	if (!(srcp.sflags & OX9_SDISTANT))
+		dir = dir - rorg;
+	float d = normalizeLen(dir);
+	if (d == 0.0f)
+		return false;	/* at source */
+					/* compute sample size */
+	if (srcp.sflags & OX9_SFLAT) {
+		dom = -dot(srcp.ss[OX9_SW], dir);
+		dom *= part.sz[OX9_SU] * part.sz[OX9_SV] * (1.0f / OX9_MAXSPART / OX9_MAXSPART);
+	} else if (srcp.sflags & OX9_SCYL) {
+		const float3 dv = srcp.ss[OX9_SU];
+		float c = dot(dir, dv);
+		c *= c / dot(dv, dv);
+		dom = sqrtf(1.0f - c);
+		dom *= part.sz[OX9_SU] * (1.0f / OX9_MAXSPART);
+	} else {
+		dom = part.sz[OX9_SU] * part.sz[OX9_SV] * (float)part.sz[OX9_SW] *
+			(1.0f / OX9_MAXSPART / OX9_MAXSPART / OX9_MAXSPART);
+	}
+	if (srcp.sflags & OX9_SDISTANT) {
+		dom *= srcp.ss2;
+		d = OX9_FHUGE;
+	} else {
+		if (dom <= 1e-4f)
+			return false;	/* behind source? */
+		dom *= srcp.ss2 / (d * d);
+	}
+					/* srcray() checks */
+	if (srcp.sflags & OX9_SDISTANT) {
+		if ((srcp.sflags & OX9_SSPOT) && srcp.has_spot &&
+				ox9SpotOut(rorg, dir, srcp.spot_aim, srcp.spot_siz, srcp.spot_flen))
+			return false;
+		return true;
+	}
+	if ((srcp.sflags & OX9_SPROX) && d > srcp.prox)
+		return false;
+	if ((srcp.sflags & OX9_SSPOT) && srcp.has_spot) {
+		if (ox9SpotOut(rorg, dir, srcp.spot_aim, srcp.spot_siz, srcp.spot_flen))
+			return false;
+		dom *= d * d;
+		d += srcp.spot_flen;
+		dom /= d * d;
+	}
+	return true;
+}
+
+/* direct(): queue a shadow ray for every source sample with a nonzero coefficient. */
+static __device__ void ox9Direct(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf &s, const Ox9NormDat &nd)
+{
+	for (int sn = 0; sn < params.source_count; sn++) {
+		const Ox9Source &src = params.sources[sn];
+						/* srcskip() */
+		if (src.sflags & OX9_SSKIP)
+			continue;
+		if ((src.sflags & (OX9_SPROX | OX9_SDISTANT)) == OX9_SPROX) {
+			const float3 dv = s.rop - src.sloc;
+			const float lim = src.prox + src.srad;
+			if (dot(dv, dv) > lim * lim)
+				continue;
+		}
+		ox9Partition(sn, r, s.rop, [&](const Ox9Part &part, int np) {
+			float3 ldir;
+			float dom;
+			if (!ox9SourceSample(T, sn, part, np, s.rop, ldir, dom))
+				return;
+			const float3 coef = ox9DirNorm(nd, r.dir, ldir, dom);
+			if (intens(coef) <= 0.0f)
+				return;
+			Ox9Ray sr;
+			sr.org = s.rop;
+			sr.dir = ldir;
+			sr.coef = r.coef * coef;
+			sr.weight = r.weight;
+			sr.rmax = 0.0f;
+			sr.dist = r.dist + s.rot;
+			sr.crtype = r.crtype | OX9_SHADOW;
+			sr.rlvl = r.rlvl + 1;
+			sr.rsrc = sn;
+			sr.lengthen = 0;
+			/* Trace the shadow ray now. Shadow rays only continue through
+			 * transmitting surfaces and mirrors, one ray at a time, so this
+			 * uses at most one more stack entry however many sources there are. */
+			const int base = T.sp;
+			ox9Push(T, sr);
+			ox9RunShadow(T, base);
+		});
+	}
+}
+
+/* Any vector perpendicular to unit vector n (getperpendicular()). */
+static __device__ float3 ox9Perpendicular(const float3 &n)
+{
+	const float3 a = fabsf(n.x) < 0.6f ? f3(1.0f, 0.0f, 0.0f) : fabsf(n.y) < 0.6f ? f3(0.0f, 1.0f, 0.0f) : f3(0.0f, 0.0f, 1.0f);
+	float3 u = cross(n, a);
+	normalizeLen(u);
+	return u;
+}
+
+/* gaussamp(): sample rough specular reflection and transmission. */
+static __device__ void ox9GaussSamp(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf &s, const Ox9NormDat &np)
+{
+	if ((np.specfl & (OX9_SP_REFL | OX9_SP_RBLT)) != OX9_SP_REFL &&
+			(np.specfl & (OX9_SP_TRAN | OX9_SP_TBLT)) != OX9_SP_TRAN)
+		return;
+	const float3 u = ox9Perpendicular(np.pnorm);
+	const float3 v = cross(np.pnorm, u);
+	Ox9Ray sr;
+						/* reflection */
+	if ((np.specfl & (OX9_SP_REFL | OX9_SP_RBLT)) == OX9_SP_REFL &&
+			ox9Spawn(T, r, s, OX9_SPECULAR, &np.scolor, sr)) {
+		int nstarget = 1;
+		if (params.specjitter > 1.5f) {	/* multiple samples? */
+			nstarget = (int)(params.specjitter * r.weight + 0.5f);
+			if (sr.weight <= params.minweight * nstarget)
+				nstarget = (int)(sr.weight / params.minweight);
+			if (nstarget > OX9_MAXSAMP)
+				nstarget = OX9_MAXSAMP;
+			if (nstarget > 1) {
+				const float d = 1.0f / nstarget;
+				sr.coef = sr.coef * d;
+				sr.weight *= d;
+			} else
+				nstarget = 1;
+		}
+		float3 dirs[OX9_MAXSAMP];
+		float wts[OX9_MAXSAMP];
+		const int maxiter = 10 * nstarget;
+		int nstaken = 0, ntrials = 0;
+		for (; nstaken < nstarget && ntrials < maxiter; ntrials++) {
+			const float rv0 = T.rng.uniform();
+			float rv1 = T.rng.uniform();
+			float d = 2.0f * OX9_PI * rv0;
+			const float cosp = cosf(d), sinp = sinf(d);
+			if ((0.0f <= params.specjitter) & (params.specjitter < 1.0f))
+				rv1 = 1.0f - params.specjitter * rv1;
+			d = rv1 <= OX9_FTINY ? 1.0f : sqrtf(np.alpha2 * -logf(rv1));
+			const float3 h = np.pnorm + (u * cosp + v * sinp) * d;
+			d = -2.0f * dot(h, r.dir) / (1.0f + d * d);
+			float3 dir = r.dir + h * d;
+			if ((d = dot(dir, s.ron)) <= OX9_FTINY)
+				continue;	/* sample rejection test */
+			normalizeLen(dir);
+			dirs[nstaken] = dir;
+			wts[nstaken] = nstarget > 1 ? 2.0f / (1.0f + s.rod / d) : 1.0f;	/* W-G-M-D adjustment */
+			nstaken++;
+		}
+		const float scale = nstarget > 1 ? (float)nstarget / ntrials : 1.0f;
+		for (int i = 0; i < nstaken; i++) {
+			Ox9Ray c = sr;
+			c.dir = dirs[i];
+			c.coef = sr.coef * (wts[i] * scale);
+			ox9Push(T, c);
+		}
+	}
+						/* transmission */
+	const float3 tcoef = np.mcolor * np.tspec;
+	if ((np.specfl & (OX9_SP_TRAN | OX9_SP_TBLT)) == OX9_SP_TRAN &&
+			ox9Spawn(T, r, s, OX9_SPECULAR, &tcoef, sr)) {
+		int nstarget = 1;
+		if (params.specjitter > 1.5f) {
+			nstarget = (int)(params.specjitter * r.weight + 0.5f);
+			if (sr.weight <= params.minweight * nstarget)
+				nstarget = (int)(sr.weight / params.minweight);
+			if (nstarget > OX9_MAXSAMP)
+				nstarget = OX9_MAXSAMP;
+			if (nstarget > 1) {
+				const float d = 1.0f / nstarget;
+				sr.coef = sr.coef * d;
+				sr.weight *= d;
+			} else
+				nstarget = 1;
+		}
+		const int maxiter = 10 * nstarget;
+		for (int nstaken = 0, ntrials = 0; nstaken < nstarget && ntrials < maxiter; ntrials++) {
+			const float rv0 = T.rng.uniform();
+			float rv1 = T.rng.uniform();
+			float d = 2.0f * OX9_PI * rv0;
+			const float cosp = cosf(d), sinp = sinf(d);
+			if ((0.0f <= params.specjitter) & (params.specjitter < 1.0f))
+				rv1 = 1.0f - params.specjitter * rv1;
+			d = rv1 <= OX9_FTINY ? 1.0f : sqrtf(np.alpha2 * -logf(rv1));
+			float3 dir = np.prdir + (u * cosp + v * sinp) * d;
+			if (dot(dir, s.ron) >= -OX9_FTINY)
+				continue;
+			normalizeLen(dir);
+			Ox9Ray c = sr;
+			c.dir = dir;
+			ox9Push(T, c);
+			nstaken++;
+		}
+	}
+}
+
+/* The part of m_normal() shared with shadow rays: material data and the
+ * specular transmitted ray. Returns false when shading is complete. */
+static __device__ bool ox9NormalBegin(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m, Ox9NormDat &nd)
+{
+	const bool shadow = r.crtype & OX9_SHADOW;
+	if (shadow && m.type != OX9_MAT_TRANS)
+		return false;	/* easy shadow test */
+	if (s.rod < 0.0f) {	/* back side */
+		if (!params.backvis) {
+			ox9RayTrans(T, r, s);
+			return false;
+		}
+		ox9Flip(s);
+	}
+	nd.type = m.type;
+	nd.mcolor = f3(m.arg[0], m.arg[1], m.arg[2]) * ox9Function(m.func, r.dir);
+	nd.specfl = 0;
+	nd.alpha2 = m.arg[4] * m.arg[4];
+	if (nd.alpha2 <= OX9_FTINY)
+		nd.specfl |= OX9_SP_PURE;
+	nd.pnorm = s.ron;
+	nd.pdot = s.rod;
+	if (s.flat)
+		nd.specfl |= OX9_SP_FLAT;
+	if (nd.pdot < 0.001f)
+		nd.pdot = 0.001f;
+	nd.rspec = m.arg[3];
+	nd.fest = 0.0f;
+	if ((nd.specfl & OX9_SP_PURE) && nd.rspec >= OX9_FRESTHRESH) {
+		nd.fest = OX9_FRESNE(nd.pdot);
+		nd.rspec += nd.fest * (1.0f - nd.rspec);
+	}
+	if (m.type == OX9_MAT_TRANS) {
+		nd.trans = m.arg[5] * (1.0f - nd.rspec);
+		nd.tspec = nd.trans * m.arg[6];
+		nd.tdiff = nd.trans - nd.tspec;
+		if (nd.tspec > OX9_FTINY) {
+			nd.specfl |= OX9_SP_TRAN;
+			if (!(nd.specfl & OX9_SP_PURE) && params.specthresh >= nd.tspec - OX9_FTINY)
+				nd.specfl |= OX9_SP_TBLT;
+			nd.prdir = r.dir;
+		}
+	} else
+		nd.tdiff = nd.tspec = nd.trans = 0.0f;
+	nd.rdiff = 1.0f - nd.trans - nd.rspec;
+						/* transmitted ray */
+	if ((nd.specfl & (OX9_SP_TRAN | OX9_SP_PURE | OX9_SP_TBLT)) == (OX9_SP_TRAN | OX9_SP_PURE)) {
+		const float3 rc = nd.mcolor * nd.tspec;
+		Ox9Ray c;
+		if (ox9Spawn(T, r, s, OX9_TRANS, &rc, c)) {
+			c.dir = nd.prdir;
+			c.lengthen = r.lengthen && nd.tspec >= 1.0f - OX9_FTINY;
+			ox9Push(T, c);
+		}
+	}
+	return !shadow;
+}
+
+/* m_normal(): plastic, metal and trans. */
+static __device__ void ox9ShadeNormal(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m)
+{
+	Ox9NormDat nd;
+	if (!ox9NormalBegin(T, r, s, m, nd))
+		return;
+						/* specular reflection */
+	if (nd.rspec > OX9_FTINY) {
+		nd.specfl |= OX9_SP_REFL;
+		if (m.type != OX9_MAT_METAL)
+			nd.scolor = f3(nd.rspec);
+		else if (nd.fest > OX9_FTINY) {
+			const float d = m.arg[3] * (1.0f - nd.fest);
+			nd.scolor = f3(nd.fest) + nd.mcolor * d;
+		} else
+			nd.scolor = nd.mcolor * nd.rspec;
+		if (!(nd.specfl & OX9_SP_PURE) && params.specthresh >= nd.rspec - OX9_FTINY)
+			nd.specfl |= OX9_SP_RBLT;
+		nd.vrefl = r.dir + nd.pnorm * (2.0f * nd.pdot);
+		normalizeLen(nd.vrefl);
+	} else
+		nd.scolor = f3(0.0f);
+	if ((nd.specfl & (OX9_SP_REFL | OX9_SP_PURE | OX9_SP_RBLT)) == (OX9_SP_REFL | OX9_SP_PURE)) {
+		Ox9Ray c;
+		if (ox9Spawn(T, r, s, OX9_REFLECTED, &nd.scolor, c)) {
+			c.dir = nd.vrefl;
+			ox9Push(T, c);
+		}
+	}
+	if ((nd.specfl & OX9_SP_PURE) && nd.rdiff <= OX9_FTINY && nd.tdiff <= OX9_FTINY)
+		return;	/* 100% pure specular */
+	if (!(nd.specfl & OX9_SP_PURE))
+		ox9GaussSamp(T, r, s, nd);
+						/* ambient (no ambient calculation: -av) */
+	if (nd.rdiff > OX9_FTINY) {
+		float3 ctmp = nd.mcolor * nd.rdiff;
+		if (nd.specfl & OX9_SP_RBLT)
+			ctmp += nd.scolor;
+		T.value += r.coef * ctmp * params.ambval;
+	}
+	if (nd.tdiff > OX9_FTINY)
+		T.value += r.coef * nd.mcolor * ((nd.specfl & OX9_SP_TBLT) ? nd.trans : nd.tdiff) * params.ambval;
+	ox9Direct(T, r, s, nd);
+}
+
+/* m_glass(): thin glass. arg[3] holds the refractive index. */
+static __device__ void ox9ShadeGlass(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m)
+{
+	const bool shadow = r.crtype & OX9_SHADOW;
+	const float rindex = m.arg[3];
+	if (!params.backvis && s.rod <= 0.0f) {
+		ox9RayTrans(T, r, s);
+		return;
+	}
+	float mc[3] = { m.arg[0], m.arg[1], m.arg[2] };
+	const bool hastrans = fmaxf(mc[0], fmaxf(mc[1], mc[2])) > 1e-15f;
+	if (hastrans) {
+		for (int i = 0; i < 3; i++)
+			if (mc[i] < 1e-15f)
+				mc[i] = 1e-15f;
+	} else if (shadow)
+		return;
+	const float3 pcol = ox9Function(m.func, r.dir);
+	if (s.rod < 0.0f)
+		ox9Flip(s);
+	const float3 pnorm = s.ron;
+	const float pdot = s.rod;
+	const float cos2 = sqrtf((1.0f - 1.0f / (rindex * rindex)) + pdot * pdot / (rindex * rindex));
+	if (hastrans)
+		for (int i = 0; i < 3; i++)
+			mc[i] = powf(mc[i], 1.0f / cos2);
+	float r1e = (pdot - rindex * cos2) / (pdot + rindex * cos2);
+	r1e *= r1e;
+	float r1m = (1.0f / pdot - rindex / cos2) / (1.0f / pdot + rindex / cos2);
+	r1m *= r1m;
+	if (hastrans) {
+		float t[3];
+		for (int i = 0; i < 3; i++) {
+			const float d = mc[i];
+			t[i] = 0.5f * (1.0f - r1e) * (1.0f - r1e) * d / (1.0f - r1e * r1e * d * d);
+			t[i] += 0.5f * (1.0f - r1m) * (1.0f - r1m) * d / (1.0f - r1m * r1m * d * d);
+		}
+		const float3 trans = f3(t[0], t[1], t[2]) * pcol;
+		Ox9Ray c;
+		if (ox9Spawn(T, r, s, OX9_TRANS, &trans, c)) {
+			c.dir = r.dir;
+			c.lengthen = r.lengthen;
+			ox9Push(T, c);
+		}
+	}
+	if (shadow)
+		return;
+	float rf[3];
+	for (int i = 0; i < 3; i++) {
+		const float d = mc[i] * mc[i];
+		rf[i] = 0.5f * r1e * (1.0f + (1.0f - 2.0f * r1e) * d) / (1.0f - r1e * r1e * d);
+		rf[i] += 0.5f * r1m * (1.0f + (1.0f - 2.0f * r1m) * d) / (1.0f - r1m * r1m * d);
+	}
+	const float3 refl = f3(rf[0], rf[1], rf[2]);
+	Ox9Ray c;
+	if (ox9Spawn(T, r, s, OX9_REFLECTED, &refl, c)) {
+		c.dir = r.dir + pnorm * (2.0f * pdot);
+		normalizeLen(c.dir);
+		ox9Push(T, c);
+	}
+}
+
+/* m_mirror(): mirror, including relays to virtual sources. */
+/* Returns the alternate material to shade with instead, or -1 when done. */
+static __device__ int ox9ShadeMirror(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m)
+{
+	const Ox9Source *src = r.rsrc >= 0 ? &params.sources[r.rsrc] : NULL;
+	const bool aimed_here = src && src->obj == s.obj;
+	if (m.alt != -1 && !aimed_here && !((r.crtype & (OX9_AMBIENT | OX9_SPECULAR)) && s.rod > 0.0f)) {
+		if (m.alt >= 0)
+			return m.alt;
+		ox9RayTrans(T, r, s);	/* void */
+		return -1;
+	}
+	if (src && !aimed_here)
+		return -1;	/* bad source ray */
+	if (s.rod < 0.0f) {	/* back is black */
+		if (!params.backvis)
+			ox9RayTrans(T, r, s);
+		return -1;
+	}
+	const float3 mcolor = f3(m.arg[0], m.arg[1], m.arg[2]) * ox9Function(m.func, r.dir);
+	Ox9Ray c;
+	const bool ok = ox9Spawn(T, r, s, OX9_REFLECTED, &mcolor, c);
+	if (src) {
+		if (!ok)	/* only an expired weight stops a shadow ray */
+			return -1;
+		c.rsrc = src->next;	/* source we're aiming for next */
+	} else if (!ok)
+		return -1;
+	c.dir = r.dir + s.ron * (2.0f * s.rod);
+	normalizeLen(c.dir);
+	ox9Push(T, c);
+	return -1;
+}
+
+/* rayshade() for one material, with the -i irradiance hack (raytirrad()). */
+template <bool SHADOW>
+static __device__ void ox9Shade(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, int material)
+{
+	/* OptiX forbids recursion, so alternate materials (illum, mirror) loop here
+	 * and shadow rays get their own instantiation that never calls direct(). */
+	for (int depth = 0; depth < 4; depth++) {
+		if (material < 0) {	/* no material */
+			ox9RayTrans(T, r, s);
+			return;
+		}
+		const Ox9Material *m = &params.materials[material];
+		const bool islight = m->type == OX9_MAT_LIGHT || m->type == OX9_MAT_ILLUM ||
+			m->type == OX9_MAT_GLOW || m->type == OX9_MAT_SPOT;
+		if (params.do_irrad && !(r.crtype & ~(OX9_PRIMARY | OX9_TRANS))) {
+			if (m->flags & OX9_MF_TRANSP) {
+				ox9RayTrans(T, r, s);
+				return;
+			}
+			if (!islight)
+				m = &params.materials[params.lamb];
+		}
+		if (m->flags & OX9_MF_UNHANDLED)
+			return;	/* the host warned about it */
+		switch (m->type) {
+		case OX9_MAT_PLASTIC:
+		case OX9_MAT_METAL:
+		case OX9_MAT_TRANS:
+			if constexpr (SHADOW) {
+				Ox9NormDat nd;
+				ox9NormalBegin(T, r, s, *m, nd);
+			} else
+				ox9ShadeNormal(T, r, s, *m);
+			return;
+		case OX9_MAT_GLASS:
+			ox9ShadeGlass(T, r, s, *m);
+			return;
+		case OX9_MAT_MIRROR:
+			material = ox9ShadeMirror(T, r, s, *m);
+			break;
+		case OX9_MAT_LIGHT:
+		case OX9_MAT_ILLUM:
+		case OX9_MAT_GLOW:
+		case OX9_MAT_SPOT:
+			material = ox9ShadeLight(T, r, s, *m);
+			break;
+		default:
+			return;
+		}
+		if (material < 0)
+			return;
+	}
+}
+
+/* ---- Evaluating a ray tree ---- */
+
+/* Trace one pending ray and shade what it finds. */
+template <bool SHADOW>
+static __device__ void ox9Evaluate(Ox9Tracer &T, const Ox9Ray &r)
+{
+	Ox9Hit hit;
+	const bool limited = r.rmax > OX9_FTINY;
+	Ox9Surf s;
+	if (ox9TraceClosest(r.org, r.dir, limited ? r.rmax : OX9_RAY_END, hit)) {
+		s.rot = hit.t;
+		s.rop = r.org + r.dir * hit.t;
+		s.ron = hit.n;
+		s.rod = -dot(r.dir, hit.n);
+		s.obj = hit.obj;
+		const Ox9Object &o = params.objects[hit.obj];
+		s.flat = o.otype == OX9_OBJ_FACE || o.otype == OX9_OBJ_RING;
+		if (r.lengthen)
+			T.length += s.rot;
+		ox9Shade<SHADOW>(T, r, s, o.material);
+		return;
+	}
+	if (r.lengthen)
+		T.length += OX9_FHUGE;
+	if (limited)
+		return;	/* hit the aft clipping plane */
+	const int sn = ox9SourceHit(r);
+	if (sn < 0)
+		return;
+	s.rot = OX9_FHUGE;
+	s.rop = r.org + r.dir * OX9_FHUGE;
+	s.ron = -r.dir;
+	s.rod = 1.0f;
+	s.obj = -1;
+	s.flat = 0;
+	ox9Shade<SHADOW>(T, r, s, params.sources[sn].material);
+}
+
+/* Evaluate pending rays until the stack is back down to base entries. */
+template <bool SHADOW>
+static __device__ void ox9RunLoop(Ox9Tracer &T, int base)
+{
+	while (T.sp > base) {
+		if (++T.traced > params.max_rays) {
+			T.sp = base;
+			T.overflow = true;
+			return;
+		}
+		const Ox9Ray next = T.stack[--T.sp];
+		ox9Evaluate<SHADOW>(T, next);
+	}
+}
+
+/* Shadow rays queued by direct(): never shaded with direct() themselves. */
+static __device__ void ox9RunShadow(Ox9Tracer &T, int base)
+{
+	ox9RunLoop<true>(T, base);
+}
+
+/* Value of a primary ray (rtrace), or of the irradiance at its origin for -I. */
+static __device__ void ox9TraceTree(Ox9Tracer &T, float3 org, float3 dir, float rmax, bool irrad)
+{
+	T.sp = 0;
+	T.value = f3(0.0f);
+	T.length = 0.0f;
+	T.traced = 0u;
+	T.overflow = false;
+
+	Ox9Ray r;
+	r.org = org;
+	r.dir = dir;
+	r.coef = f3(1.0f);
+	r.weight = 1.0f;
+	r.rmax = rmax;
+	r.dist = 0.0f;
+	r.crtype = OX9_PRIMARY;
+	r.rlvl = 0;
+	r.rsrc = -1;
+	r.lengthen = 1;
+
+	if (irrad) {	/* rayirrad(): pretend we hit a Lambertian surface */
+		Ox9Surf s;
+		s.rot = 1e-5f;
+		s.rop = org + dir * s.rot;
+		s.ron = -dir;
+		s.rod = 1.0f;
+		s.obj = -1;
+		s.flat = 0;
+		T.length = s.rot;
+		r.lengthen = 0;
+		ox9ShadeNormal(T, r, s, params.materials[params.lamb]);
+	} else
+		ox9Push(T, r);
+
+	ox9RunLoop<false>(T, 0);
+	if (T.overflow)
+		ox9RecordException(T.traced > params.max_rays ? OX9_EXC_RAYS : OX9_EXC_STACK);
+}

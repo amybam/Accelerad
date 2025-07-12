@@ -9,18 +9,39 @@ develops. This branch ports Accelerad's GPU code to the OptiX 7+ API
 | Phase | Content | State |
 |---|---|---|
 | P1 | Build system, OptiX 9 host layer, rtrace launch scaffold | **done** |
-| P2 | rtrace direct lighting: geometry, materials, sources, sky functions | next |
-| P3 | Brute-force ambient (`-aa 0 -ab N`), `-I` | |
+| P2 | rtrace direct lighting: geometry, materials, sources, sky functions, `-I`/`-i` | **done** |
+| P3 | Brute-force ambient (`-aa 0 -ab N`) | next |
 | P4 | rcontrib | |
 | P5 | rpict | |
 | P6 | Irradiance cache (k-means, adaptive seeding) | |
 | P7 | Performance, packaging | |
 
-Until P2 lands, `rtrace -g+` builds and launches the OptiX 9 pipeline but
-**refuses to print results**, because the scene is not translated yet. Use
-`-g-` for CPU results. rpict and rcontrib report that they are not ported yet.
-For development only, `ACCELERAD_ALLOW_INCOMPLETE_GPU=1` lets rtrace print
-the (scene-less) GPU values.
+`rtrace -g+` now computes direct lighting (`-ab 0`) on the GPU and matches
+`-g-` to about 1e-6 relative. With
+`-ab` above 0 it stops with an error that points to `-g-`. rpict and rcontrib
+report that they are not ported yet.
+
+What the GPU handles in P2:
+
+- Geometry: polygons (triangulated, as in Radiance), spheres, bubbles, cones,
+  cups, cylinders, tubes and rings. Curved surfaces are intersected in double
+  precision in an intersection program.
+- Materials: plastic, metal, trans (with W-G-M-D sampling of rough specular,
+  `-ss`, `-st`), glass, mirror (including virtual sources), light, illum,
+  glow, spotlight, and the `-i`/`-I` irradiance hack.
+- Patterns: the sky functions `skybr` (skybright.cal, gensky) and `skybright`
+  (perezlum.cal, gendaylit).
+- Sources: Radiance's own source table (after `marksources()` and
+  `markvirtuals()`), with `-ds` partitioning, `-dj` jitter, `-dr` virtual
+  sources, proximity and spotlights. `-dc`/`-dt` thresholding is not
+  implemented: the GPU tests every shadow ray, like `-dt 0`.
+
+Not yet handled (rtrace warns "no GPU support for ..." and the object or
+modifier contributes nothing): meshes, instances, textures and any other
+pattern or function file, `mixfunc`/`mixdata`, dielectric, BSDF and the
+`*func`/`*data` materials, antimatter. `-or`/`-ox` (mirrored outputs) are
+zero. Random sampling (rough specular, `-dj`) uses a different generator from
+Radiance, so those values agree only statistically.
 
 ## Building (Windows)
 
@@ -52,6 +73,8 @@ device, compiler and cache messages.
 |---|---|
 | `src/rt/optix9/ox9.h`, `ox9_context.c` | host layer: context, device buffers, modules (OptiX-IR/PTX from `RAYPATH`), pipelines, shader binding tables, launches; all errors go through Radiance's `error()` |
 | `src/rt/optix9/ox9_params.h` | launch parameters shared by host and device (replaces OptiX 6 scoped variables) |
+| `src/rt/optix9/ox9_scene.c` | scene translation: objects, materials, functions and the source table to device buffers; triangle and custom-primitive GAS under one IAS |
+| `src/rt/optix9/ox9_radiance.cuh` | device port of Radiance's ray tree: `rayorigin`, `raytrans`, `m_normal`, `m_glass`, `m_mirror`, `m_light`, `direct`, source partitioning, sky functions |
 | `src/rt/optix9/ox9_device.h`, `*.cu` | device programs |
 | `src/rt/optix9/ox9_rtrace.c`, `ox9_rpict.c`, `ox9_rcontrib.c` | tool entry points (`computeOptix`, `renderOptix`, `contribOptix`) |
 | `src/rt/optix_*.c`, `src/rt/*.cu` | original OptiX 6 code, kept as the reference for the port (built only with `ACCELERAD_GPU=OPTIX6`) |
@@ -62,9 +85,16 @@ device, compiler and cache messages.
   `Ox9LaunchParams` or SBT record data. This also removes a class of OptiX 6
   bugs such as the unresolved `seed_buffer` in `closest_hit_normal_point_cloud`
   (`rpict -ab 3+` without `-i`).
-- Material programs that trace rays will be dispatched with an inline `switch`
-  in one closest-hit program per ray type, rather than OptiX 6's bindless
-  callables (which would have to become slower continuation callables).
-- Trace depth follows `-lr` (0: device limit), clamped to the device maximum
-  (31 on current GPUs) with a warning.
-- `cudart` is linked statically, so no CUDA DLL needs to ship with the binaries.
+- OptiX forbids recursion in device code, so the ray tree is evaluated in
+  the ray-generation program with an explicit stack (`Ox9Tracer`): each
+  pending ray carries the product of the coefficients above it and adds its
+  value straight to the primary ray's. Closest-hit programs only report the
+  hit. The pipeline trace depth is 1; `-lr` and `-lw` are applied when rays
+  are spawned, as in `rayorigin()`. Shadow rays run in their own loop that
+  never calls `direct()`, and alternate materials (illum, mirror) are
+  resolved in a loop rather than by recursion.
+- The GPU build calls `marksources()` (the OptiX 6 build skipped it and
+  built its own light list) and uploads Radiance's `source[]` table as is.
+- Polygon triangles are grown by about 2e-6 of the scene scale, because
+  Radiance counts a ray through a polygon's boundary as a hit and in single
+  precision such rays can slip between triangles.

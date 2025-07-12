@@ -194,7 +194,7 @@ void ox9PipelineInit(Ox9Pipeline *p, Ox9Context *ctx, size_t record_data_size)
 	p->compile_options.usesMotionBlur = 0;
 	p->compile_options.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_ANY;
 	p->compile_options.numPayloadValues = 2;	/* pointer to per-ray data */
-	p->compile_options.numAttributeValues = 2;	/* triangle barycentrics */
+	p->compile_options.numAttributeValues = 3;	/* custom primitives report their normal */
 	p->compile_options.exceptionFlags = OPTIX_EXCEPTION_FLAG_STACK_OVERFLOW | OPTIX_EXCEPTION_FLAG_TRACE_DEPTH;
 #ifdef ACCELERAD_DEBUG
 	p->compile_options.exceptionFlags |= OPTIX_EXCEPTION_FLAG_DEBUG;
@@ -475,6 +475,8 @@ static const char *exceptionName(int code)
 	switch (code) {
 	case OPTIX_EXCEPTION_CODE_STACK_OVERFLOW: return "stack overflow";
 	case OPTIX_EXCEPTION_CODE_TRACE_DEPTH_EXCEEDED: return "trace depth exceeded";
+	case OX9_EXC_STACK: return "ray tree deeper than the GPU ray stack";
+	case OX9_EXC_RAYS: return "ray tree has too many rays";
 	default: return code >= 0 ? "user exception" : "OptiX exception";
 	}
 }

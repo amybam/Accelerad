@@ -127,6 +127,7 @@ endif()
 # OptiX 7+ backend (src/rt/optix9)
 if(ACCELERAD_GPU STREQUAL "OPTIX9")
   find_package(CUDAToolkit REQUIRED)
+  add_definitions(-DACCELERAD_OX9)
   if(WIN32)
     set(OptiX9_INSTALL_DIR "C:/ProgramData/NVIDIA Corporation/OptiX SDK 9.0.0" CACHE PATH "Path to the OptiX 7+ SDK.")
   else()
@@ -140,7 +141,7 @@ if(ACCELERAD_GPU STREQUAL "OPTIX9")
   set(ACCELERAD_CUDA_ARCH "sm_75" CACHE STRING "Lowest GPU architecture to support (OptiX-IR target).")
 
   set(OX9_DIR "${CMAKE_CURRENT_SOURCE_DIR}/optix9")
-  set(OX9_DEVICE_HEADERS "${OX9_DIR}/ox9_params.h" "${OX9_DIR}/ox9_device.h")
+  set(OX9_DEVICE_HEADERS "${OX9_DIR}/ox9_params.h" "${OX9_DIR}/ox9_device.h" "${OX9_DIR}/ox9_radiance.cuh")
   set(OX9_DEVICE_SOURCES
     ox9_rtrace.cu
   )
@@ -162,7 +163,8 @@ if(ACCELERAD_GPU STREQUAL "OPTIX9")
   add_custom_target(accelerad_optixir ALL DEPENDS ${OX9_IR_FILES})
 
   set(ACCELERAD_LIBRARY accelerad)
-  add_library(${ACCELERAD_LIBRARY} optix9/ox9_context.c optix9/ox9_util.c optix9/ox9.h optix9/ox9_params.h)
+  add_library(${ACCELERAD_LIBRARY} optix9/ox9_context.c optix9/ox9_scene.c optix9/ox9_util.c
+    optix9/ox9.h optix9/ox9_params.h optix9/ox9_scene.h)
   target_include_directories(${ACCELERAD_LIBRARY} PUBLIC "${OptiX9_INCLUDE}" "${OX9_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
   target_link_libraries(${ACCELERAD_LIBRARY} PUBLIC CUDA::cudart_static)
   if(MSVC)
