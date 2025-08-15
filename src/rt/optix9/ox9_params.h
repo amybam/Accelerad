@@ -55,13 +55,15 @@ typedef struct {
 	int otype;			/* Radiance OBJ_FACE, OBJ_SPHERE, ... */
 	int material;		/* index into materials, -1 if none */
 	int func;			/* pattern above the material (rare), -1 if none */
-	int pad;
+	int flags;			/* OX9_OF_* */
 	float3 normal;		/* face, ring: unit normal; cone: unit axis */
 	float3 p0, p1;		/* sphere and ring: center in p0; cone: base, top */
 	float r0, r1;		/* sphere: radius in r0; cone and ring: radii */
 	float length;		/* cone: axis length */
 	float pad2;
 } Ox9Object;
+
+#define OX9_OF_AMBEXCL	1	/* excluded from the ambient calculation (-ae, -ai) */
 
 /* Materials. arg layout follows the Radiance real arguments, except:
  * light, illum, glow and spot keep r g b (and glow radius or spot angle) in
@@ -148,6 +150,8 @@ typedef struct {
 	float dstrsrc;				/* -dj */
 	float srcsizerat;			/* -ds */
 	float3 ambval;				/* -av, adjusted as ambient.c does without an ambient calculation */
+	int ambounce;				/* -ab */
+	int ambdiv;					/* -ad */
 	unsigned int seed;			/* random sequence for this launch */
 	unsigned int max_rays;		/* rays traced per launch index before giving up */
 

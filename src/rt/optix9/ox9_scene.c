@@ -268,6 +268,8 @@ static int getMaterial(Ox9SceneBuild *b, OBJREC *m)
 	return index;
 }
 
+extern OBJECT ambset[];		/* ambient.c: -ae/-ai modifiers */
+
 /* ---- Geometry ---- */
 
 static int addObject(Ox9SceneBuild *b, OBJREC *o, int material)
@@ -277,6 +279,8 @@ static int addObject(Ox9SceneBuild *b, OBJREC *o, int material)
 	x->otype = o->otype;
 	x->material = material;
 	x->func = -1;
+	if (ambincl != -1 && ambincl != inset(ambset, o->omod))
+		x->flags |= OX9_OF_AMBEXCL;
 	b->obj_of[objndx(o)] = (int)b->objects.count - 1;
 	return (int)b->objects.count - 1;
 }
@@ -702,6 +706,8 @@ void ox9SettingsParams(Ox9LaunchParams *params)
 	params->srcsizerat = (float)srcsizerat;
 	params->seed = 0x9e3779b9u;
 	params->max_rays = 1u << 20;
+	params->ambounce = ambounce;
+	params->ambdiv = ambdiv;
 					/* multambient() without an ambient calculation (dumbamb) */
 	if ((ambvwt <= 0) | (navsum == 0)) {
 		params->ambval.x = colval(ambval, RED);

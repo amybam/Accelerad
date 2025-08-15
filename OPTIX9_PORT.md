@@ -10,16 +10,20 @@ develops. This branch ports Accelerad's GPU code to the OptiX 7+ API
 |---|---|---|
 | P1 | Build system, OptiX 9 host layer, rtrace launch scaffold | **done** |
 | P2 | rtrace direct lighting: geometry, materials, sources, sky functions, `-I`/`-i` | **done** |
-| P3 | Brute-force ambient (`-aa 0 -ab N`) | next |
-| P4 | rcontrib | |
+| P3 | Brute-force ambient (`-aa 0 -ab N`) | **done** |
+| P4 | rcontrib | next |
 | P5 | rpict | |
 | P6 | Irradiance cache (k-means, adaptive seeding) | |
 | P7 | Performance, packaging | |
 
-`rtrace -g+` now computes direct lighting (`-ab 0`) on the GPU and matches
-`-g-` to about 1e-6 relative. With
-`-ab` above 0 it stops with an error that points to `-g-`. rpict and rcontrib
-report that they are not ported yet.
+`rtrace -g+` computes direct lighting (`-ab 0`) on the GPU and matches `-g-`
+to about 1e-6 relative. With
+`-aa 0` it also computes ambient bounces (`-ab N`) by brute-force hemisphere
+sampling, as Radiance does without an irradiance cache; those results agree
+with `-g-` statistically. `-ab` above 0 with
+`-aa` above 0 (the irradiance cache, rtrace's default) stops with an error
+that suggests `-aa 0` or `-g-`. rpict and rcontrib report that they are not
+ported yet.
 
 What the GPU handles in P2:
 
@@ -35,6 +39,15 @@ What the GPU handles in P2:
   `markvirtuals()`), with `-ds` partitioning, `-dj` jitter, `-dr` virtual
   sources, proximity and spotlights. `-dc`/`-dt` thresholding is not
   implemented: the GPU tests every shadow ray, like `-dt 0`.
+
+Ambient (P3), as `multambient()` and `doambient()` with `-aa 0`: `-ab`,
+`-ad` (with Radiance's weight-based reduction of the division count), `-av`,
+`-ae`/`-ai`/`-aE`/`-aI`, `-lw` and `-lr` (Russian roulette), `-I` and `-i`.
+Differences from the CPU: no super-sampling (`-as`; rtrace warns and
+computes as with `-as 0`, so use `-as 0` on the CPU for a like-for-like
+comparison) and no sample-collision test (`ambcollision()`). On a small
+room, 100,000 `-ab 2 -ad 1024 -I` points take 2.3 s on an RTX 5070, about 64
+times one CPU core.
 
 Not yet handled (rtrace warns "no GPU support for ..." and the object or
 modifier contributes nothing): meshes, instances, textures and any other
@@ -89,10 +102,17 @@ device, compiler and cache messages.
   the ray-generation program with an explicit stack (`Ox9Tracer`): each
   pending ray carries the product of the coefficients above it and adds its
   value straight to the primary ray's. Closest-hit programs only report the
-  hit. The pipeline trace depth is 1; `-lr` and `-lw` are applied when rays
+  hit. An ambient hemisphere is one stack entry that hands out its `-ad`
+  samples one at a time, each after the previous sample's tree is done, so
+  the stack grows by about one entry per bounce. The pipeline trace depth is 1; `-lr` and `-lw` are applied when rays
   are spawned, as in `rayorigin()`. Shadow rays run in their own loop that
   never calls `direct()`, and alternate materials (illum, mirror) are
   resolved in a loop rather than by recursion.
+- OptiX inlines every function on a path to `optixTrace()`, so the device
+  code keeps one call site per path: one shading call in `ox9Evaluate()`
+  (the `-I` root included), and source partitions come from an iterator
+  rather than a callback. With several call sites the module took 217 s to
+  compile on first use instead of 5 s.
 - The GPU build calls `marksources()` (the OptiX 6 build skipped it and
   built its own light list) and uploads Radiance's `source[]` table as is.
 - Polygon triangles are grown by about 2e-6 of the scene scale, because

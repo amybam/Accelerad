@@ -1,24 +1,29 @@
 /*
  *  ox9_radiance.cuh - Radiance's ray evaluation on the GPU (OptiX 7+).
  *
- *  A port of the CPU code paths that rtrace uses without an ambient
- *  calculation (-ab 0): raytrace.c (rayorigin, raytrans, rayshade),
+ *  A port of the CPU code paths that rtrace uses without an irradiance
+ *  cache (-ab 0, or -aa 0): raytrace.c (rayorigin, raytrans, rayshade),
  *  source.c (direct, sourcehit, m_light), srcsamp.c (nextssamp and source
  *  partitioning), normal.c (m_normal, dirnorm, gaussamp), glass.c,
- *  m_mirror.c, and the sky functions of skybright.cal and perezlum.cal.
+ *  m_mirror.c, ambient.c and ambcomp.c (multambient, samp_hemi, ambsample
+ *  without storage), and the sky functions of skybright.cal and perezlum.cal.
  *
  *  Radiance evaluates a ray tree recursively. Every value in that tree is a
  *  sum of child values times coefficients, so here the tree is walked with
  *  an explicit stack: each pending ray carries the product of coefficients
  *  from the root (its contribution weight), and light found anywhere is
- *  added to the root's value directly. Shadow rays are ordinary entries on
- *  the same stack, so OptiX never recurses (trace depth 1).
+ *  added to the root's value directly. Shadow rays are traced as soon as
+ *  direct() makes them, in their own loop; an ambient hemisphere is one
+ *  stack entry that spawns its samples one at a time. OptiX never recurses
+ *  (trace depth 1).
  *
  *  Differences from the CPU, by design:
  *  - All shadow rays are tested (as with -dt 0); the CPU skips some below
  *    the -dt threshold and estimates them from hit statistics.
  *  - Random numbers (specular sampling, -dj jitter, Russian roulette) come
  *    from a per-ray PCG generator, not Radiance's urand() sequences.
+ *  - Ambient hemispheres are not super-sampled (-as) and samples are not
+ *    tested for collisions (ambcollision()).
  *  - Arithmetic is single precision except where noted.
  */
 
@@ -131,7 +136,19 @@ struct Ox9Ray {
 	int rlvl;		/* reflection level */
 	int rsrc;		/* source aimed at, -1 for none */
 	int lengthen;	/* add this ray's distance to the root's effective length */
+	int adepth;		/* ambient hemispheres above this ray (rdepth in multambient()) */
+	/* A stack entry is either a ray or an ambient hemisphere (kind OX9_HEMI)
+	 * that hands out its samples one at a time, so a hemisphere of -ad
+	 * samples takes one stack entry. A hemisphere keeps the surface point in
+	 * org, the surface normal in dir and the sample coefficient in coef. */
+	int kind;
+	int ns, idx, nok;	/* hemisphere: divisions per axis, next sample, samples spawned */
+	float3 ux;		/* hemisphere: tangent axis */
 };
+
+#define OX9_RAY		0
+#define OX9_HEMI	1
+#define OX9_IRRAD	2	/* root of -I: evaluated without tracing */
 
 /* Closest hit filled in by the hit programs. */
 struct Ox9Hit {
@@ -202,6 +219,8 @@ static __device__ bool ox9Spawn(Ox9Tracer &T, const Ox9Ray &p, const Ox9Surf &s,
 	c.weight = p.weight * rw;
 	c.dist = p.dist + s.rot;
 	c.lengthen = 0;
+	c.adepth = p.adepth;
+	c.kind = OX9_RAY;
 	if (c.weight <= 0.0f)
 		return false;
 	if (!(c.crtype & OX9_SHADOW)) {
@@ -459,28 +478,33 @@ struct Ox9Part {
 	int ct[3], sz[3];
 };
 
-/* Partition a source as flatpart(), cylpart() or nopart() would, calling
- * leaf(part, np) for each leaf; np is the leaf count (si->np). */
-template <typename Leaf>
-static __device__ void ox9Partition(int sn, const Ox9Ray &r, const float3 &rorg, Leaf leaf)
+/* Partition a source as flatpart(), cylpart() or nopart() would. This is an
+ * iterator rather than a callback so that the caller's per-leaf code, which
+ * traces shadow rays, is compiled once: OptiX inlines everything that leads
+ * to optixTrace(). */
+struct Ox9PartNode { Ox9Part p; float3 cent, u, v; float du2, dv2; int mp; };
+struct Ox9PartIter {
+	Ox9PartNode stack[8];
+	int sp;
+	int mode;		/* 0 done, 1 single leaf (nopart), 2 cylinder, 3 flat */
+	Ox9PartNode root;
+};
+
+static __device__ void ox9PartBegin(Ox9PartIter &it, int sn, const Ox9Ray &r, const float3 &rorg)
 {
 	const Ox9Source &src = params.sources[sn];
 	int base = sn;
 	for (int guard = 0; (params.sources[base].sflags & OX9_SVIRTUAL) && guard < 64; guard++)
 		base = params.sources[base].next;
 	const int otype = params.sources[base].otype;
+	const Ox9Part whole = { { 0, 0, 0 }, { OX9_MAXSPART, OX9_MAXSPART, OX9_MAXSPART } };
 
-	Ox9Part root = { { 0, 0, 0 }, { OX9_MAXSPART, OX9_MAXSPART, OX9_MAXSPART } };
+	it.sp = 0;
+	it.root.p = whole;
+	it.mode = 1;
 	if (params.srcsizerat <= OX9_FTINY ||
-			!(otype == OX9_OBJ_FACE || otype == OX9_OBJ_RING || otype == OX9_OBJ_CYLINDER)) {
-		leaf(root, 1);	/* nopart() */
-		return;
-	}
-
-	/* Each stack entry: integer partition plus world-space center and half axes. */
-	struct Node { Ox9Part p; float3 cent, u, v; float du2, dv2; int mp; };
-	Node stack[8];
-	int sp = 0;
+			!(otype == OX9_OBJ_FACE || otype == OX9_OBJ_RING || otype == OX9_OBJ_CYLINDER))
+		return;	/* nopart() */
 
 	if (otype == OX9_OBJ_CYLINDER) {	/* cylpart() */
 		const float rad2 = 1.365f * dot(src.ss[OX9_SV], src.ss[OX9_SV]);
@@ -490,86 +514,83 @@ static __device__ void ox9Partition(int sn, const Ox9Ray &r, const float3 &rorg,
 		dist2 *= dist2 / safedist2;
 		const float dist2cent = dot(v, v);
 		dist2 = dist2cent - dist2;
-		if (dist2 <= rad2)
-			return;	/* inside extended cylinder: np = 0 */
-		safedist2 *= 4.0f * r.weight * r.weight / (params.srcsizerat * params.srcsizerat);
-		if (dist2 <= 4.0f * rad2 || dist2cent >= safedist2) {
-			leaf(root, 1);
+		if (dist2 <= rad2) {
+			it.mode = 0;	/* inside extended cylinder: np = 0 */
 			return;
 		}
-		/* count leaves first (np), then visit them */
-		for (int pass = 0, np = 0; pass < 2; pass++) {
-			int count = 0;
-			sp = 0;
-			stack[sp++] = { root, src.sloc, src.ss[OX9_SU], f3(0.0f), safedist2, 0.0f, OX9_MAXSPART };
-			while (sp) {
-				Node n = stack[--sp];
-				const float3 dv = rorg - n.cent;
-				if (n.mp < 2 || dot(dv, dv) >= n.du2) {
-					if (pass) leaf(n.p, np); else count++;
-					continue;
-				}
-				Node lo = n, hi = n;
-				lo.u = hi.u = n.u * 0.5f;
-				lo.du2 = hi.du2 = n.du2 * 0.25f;
-				lo.mp = hi.mp = n.mp / 2;
-				lo.p.sz[OX9_SU] = hi.p.sz[OX9_SU] = n.p.sz[OX9_SU] >> 1;
-				lo.p.ct[OX9_SU] = n.p.ct[OX9_SU] - lo.p.sz[OX9_SU];
-				hi.p.ct[OX9_SU] = n.p.ct[OX9_SU] + hi.p.sz[OX9_SU];
-				lo.cent = n.cent - lo.u;
-				hi.cent = n.cent + hi.u;
-				stack[sp++] = hi;
-				stack[sp++] = lo;
-			}
-			np = count;
+		safedist2 *= 4.0f * r.weight * r.weight / (params.srcsizerat * params.srcsizerat);
+		if (dist2 <= 4.0f * rad2 || dist2cent >= safedist2)
+			return;
+		it.root = { whole, src.sloc, src.ss[OX9_SU], f3(0.0f), safedist2, 0.0f, OX9_MAXSPART };
+		it.mode = 2;
+	} else {						/* flatpart() */
+		const float3 v = rorg - src.sloc;
+		if (dot(v, src.ss[OX9_SW]) <= 0.0f) {
+			it.mode = 0;	/* behind source: np = 0 */
+			return;
 		}
-		return;
+		float dv2 = 2.0f * r.weight / params.srcsizerat;
+		dv2 *= dv2;
+		const float du2 = dv2 * dot(src.ss[OX9_SU], src.ss[OX9_SU]);
+		dv2 *= dot(src.ss[OX9_SV], src.ss[OX9_SV]);
+		it.root = { whole, src.sloc, src.ss[OX9_SU], src.ss[OX9_SV], du2, dv2, OX9_MAXSPART };
+		it.mode = 3;
 	}
-						/* flatpart() */
-	const float3 v = rorg - src.sloc;
-	if (dot(v, src.ss[OX9_SW]) <= 0.0f)
-		return;	/* behind source: np = 0 */
-	float dv2 = 2.0f * r.weight / params.srcsizerat;
-	dv2 *= dv2;
-	const float du2 = dv2 * dot(src.ss[OX9_SU], src.ss[OX9_SU]);
-	dv2 *= dot(src.ss[OX9_SV], src.ss[OX9_SV]);
-	for (int pass = 0, np = 0; pass < 2; pass++) {
-		int count = 0;
-		sp = 0;
-		stack[sp++] = { root, src.sloc, src.ss[OX9_SU], src.ss[OX9_SV], du2, dv2, OX9_MAXSPART };
-		while (sp) {
-			Node n = stack[--sp];
-			const float3 dv = rorg - n.cent;
-			const float d2 = dot(dv, dv);
-			if (n.mp < 2 || (d2 >= n.du2 && d2 >= n.dv2)) {
-				if (pass) leaf(n.p, np); else count++;
-				continue;
-			}
-			Node lo = n, hi = n;
-			lo.mp = hi.mp = n.mp / 2;
-			float3 newax;
-			int axis;
-			if (n.du2 > n.dv2) {	/* subdivide in U */
-				axis = OX9_SU;
-				newax = n.u * 0.5f;
-				lo.u = hi.u = newax;
-				lo.du2 = hi.du2 = n.du2 * 0.25f;
-			} else {				/* subdivide in V */
-				axis = OX9_SV;
-				newax = n.v * 0.5f;
-				lo.v = hi.v = newax;
-				lo.dv2 = hi.dv2 = n.dv2 * 0.25f;
-			}
-			lo.p.sz[axis] = hi.p.sz[axis] = n.p.sz[axis] >> 1;
-			lo.p.ct[axis] = n.p.ct[axis] - lo.p.sz[axis];
-			hi.p.ct[axis] = n.p.ct[axis] + hi.p.sz[axis];
-			lo.cent = n.cent - newax;
-			hi.cent = n.cent + newax;
-			stack[sp++] = hi;
-			stack[sp++] = lo;
+	it.stack[it.sp++] = it.root;
+}
+
+/* Restart the iteration (after counting the leaves). */
+static __forceinline__ __device__ void ox9PartRewind(Ox9PartIter &it)
+{
+	it.sp = 0;
+	if (it.mode >= 2)
+		it.stack[it.sp++] = it.root;
+}
+
+/* Next leaf partition, or false when there are no more. */
+static __device__ bool ox9PartNext(Ox9PartIter &it, const float3 &rorg, Ox9Part &leaf)
+{
+	if (it.mode == 0)
+		return false;
+	if (it.mode == 1) {
+		if (it.sp)
+			return false;
+		it.sp = 1;	/* mark the single leaf as visited */
+		leaf = it.root.p;
+		return true;
+	}
+	while (it.sp) {
+		const Ox9PartNode n = it.stack[--it.sp];
+		const float3 dv = rorg - n.cent;
+		const float d2 = dot(dv, dv);
+		if (n.mp < 2 || (it.mode == 2 ? d2 >= n.du2 : (d2 >= n.du2 && d2 >= n.dv2))) {
+			leaf = n.p;
+			return true;
 		}
-		np = count;
+		Ox9PartNode lo = n, hi = n;
+		lo.mp = hi.mp = n.mp / 2;
+		float3 newax;
+		int axis;
+		if (it.mode == 2 || n.du2 > n.dv2) {	/* subdivide in U */
+			axis = OX9_SU;
+			newax = n.u * 0.5f;
+			lo.u = hi.u = newax;
+			lo.du2 = hi.du2 = n.du2 * 0.25f;
+		} else {				/* subdivide in V */
+			axis = OX9_SV;
+			newax = n.v * 0.5f;
+			lo.v = hi.v = newax;
+			lo.dv2 = hi.dv2 = n.dv2 * 0.25f;
+		}
+		lo.p.sz[axis] = hi.p.sz[axis] = n.p.sz[axis] >> 1;
+		lo.p.ct[axis] = n.p.ct[axis] - lo.p.sz[axis];
+		hi.p.ct[axis] = n.p.ct[axis] + hi.p.sz[axis];
+		lo.cent = n.cent - newax;
+		hi.cent = n.cent + newax;
+		it.stack[it.sp++] = hi;
+		it.stack[it.sp++] = lo;
 	}
+	return false;
 }
 
 /* nextssamp() + srcray() for one partition: direction and solid angle of a
@@ -677,14 +698,21 @@ static __device__ void ox9Direct(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf &s
 			if (dot(dv, dv) > lim * lim)
 				continue;
 		}
-		ox9Partition(sn, r, s.rop, [&](const Ox9Part &part, int np) {
+		Ox9PartIter it;
+		Ox9Part part;
+		ox9PartBegin(it, sn, r, s.rop);
+		int np = 0;		/* leaf count (si->np) */
+		while (ox9PartNext(it, s.rop, part))
+			np++;
+		ox9PartRewind(it);
+		while (ox9PartNext(it, s.rop, part)) {
 			float3 ldir;
 			float dom;
 			if (!ox9SourceSample(T, sn, part, np, s.rop, ldir, dom))
-				return;
+				continue;
 			const float3 coef = ox9DirNorm(nd, r.dir, ldir, dom);
 			if (intens(coef) <= 0.0f)
-				return;
+				continue;
 			Ox9Ray sr;
 			sr.org = s.rop;
 			sr.dir = ldir;
@@ -702,7 +730,7 @@ static __device__ void ox9Direct(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf &s
 			const int base = T.sp;
 			ox9Push(T, sr);
 			ox9RunShadow(T, base);
-		});
+		}
 	}
 }
 
@@ -713,6 +741,137 @@ static __device__ float3 ox9Perpendicular(const float3 &n)
 	float3 u = cross(n, a);
 	normalizeLen(u);
 	return u;
+}
+
+/* getperpendicular(v, n, 1): a randomly oriented unit vector perpendicular to n. */
+static __device__ float3 ox9PerpendicularRandom(Ox9Tracer &T, const float3 &n)
+{
+	float v1[3], nv[3] = { n.x, n.y, n.z };
+	int ord[3];
+	v1[0] = 0.5f - T.rng.uniform();
+	v1[1] = 0.5f - T.rng.uniform();
+	v1[2] = 0.5f - T.rng.uniform();
+	switch ((int)(T.rng.uniform() * 6.0f)) {
+	case 0: ord[0] = 0; ord[1] = 1; ord[2] = 2; break;
+	case 1: ord[0] = 0; ord[1] = 2; ord[2] = 1; break;
+	case 2: ord[0] = 1; ord[1] = 0; ord[2] = 2; break;
+	case 3: ord[0] = 1; ord[1] = 2; ord[2] = 0; break;
+	case 4: ord[0] = 2; ord[1] = 0; ord[2] = 1; break;
+	default: ord[0] = 2; ord[1] = 1; ord[2] = 0; break;
+	}
+	int i;
+	for (i = 3; i--; )
+		if ((-0.6f < nv[ord[i]]) & (nv[ord[i]] < 0.6f))
+			break;
+	if (i < 0)
+		return ox9Perpendicular(n);	/* cannot happen for a unit vector */
+	v1[ord[i]] = 1.0f;
+	float3 u = cross(f3(v1[0], v1[1], v1[2]), n);
+	normalizeLen(u);
+	return u;
+}
+
+static __forceinline__ __device__ float bright(float3 c)
+{
+	return 0.265074126f * c.x + 0.670114631f * c.y + 0.064811243f * c.z;
+}
+
+/* multambient() with -aa 0: add the ambient value times acol, from a sampled
+ * hemisphere (doambient() without storage) or from -av (dumbamb). The
+ * hemisphere is pushed as one stack entry; ox9AmbientSample() spawns its rays. */
+static __device__ void ox9Ambient(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf &s, float3 acol, float3 normal)
+{
+	if ((params.ambdiv > 0) & (r.adepth < params.ambounce) &&
+			!(s.obj >= 0 && (params.objects[s.obj].flags & OX9_OF_AMBEXCL)) &&
+			bright(acol) > OX9_FTINY) {
+		float wt = r.weight;	/* samp_hemi(): number of divisions */
+		const float d = 0.8f * intens(acol) * r.weight / ((float)params.ambdiv * params.minweight);
+		if (wt > d)
+			wt = d;		/* avoid ray termination */
+		int n = (int)(sqrtf((float)params.ambdiv * wt) + 0.5f);
+		if (n < 1)
+			n = 1;
+		const float3 acoef = acol * (1.0f / (float)(n * n));
+		Ox9Ray h;
+		h.kind = OX9_HEMI;
+		h.org = s.rop;
+		h.dir = normal;
+		h.ux = ox9PerpendicularRandom(T, normal);
+		h.coef = r.coef * acoef;
+		h.weight = r.weight * fminf(intens(acoef), 1.0f);	/* rayorigin() weight of each sample */
+		h.rmax = 0.0f;
+		h.dist = r.dist + s.rot;
+		h.crtype = r.crtype;
+		h.rlvl = r.rlvl;
+		h.rsrc = -1;
+		h.lengthen = 0;
+		h.adepth = r.adepth + 1;
+		h.ns = n;
+		h.idx = 0;
+		h.nok = 0;
+		ox9Push(T, h);
+		return;
+	}
+	T.value += r.coef * acol * params.ambval;	/* dumbamb */
+}
+
+/* SDsquare2disk(): concentric map from the unit square to the unit disk. */
+static __device__ void ox9Square2Disk(float &x, float &y, float seedx, float seedy)
+{
+	const float a = 2.0f * seedx - 1.0f, b = 2.0f * seedy - 1.0f;
+	float phi, r;
+	if (a > -b) {
+		if (a > b) {
+			r = a;
+			phi = (OX9_PI / 4.0f) * (b / a);
+		} else {
+			r = b;
+			phi = (OX9_PI / 4.0f) * (2.0f - (a / b));
+		}
+	} else if (a < b) {
+		r = -a;
+		phi = (OX9_PI / 4.0f) * (4.0f + (b / a));
+	} else {
+		r = -b;
+		phi = b != 0.0f ? (OX9_PI / 4.0f) * (6.0f - (a / b)) : 0.0f;
+	}
+	r *= 0.9999999f;
+	x = r * cosf(phi);
+	y = r * sinf(phi);
+}
+
+/* ambsample() for the next division of hemisphere h (popped from the stack).
+ * Radiance's sample-collision test and super-sampling (-as) are not done. */
+static __device__ void ox9AmbientSample(Ox9Tracer &T, const Ox9Ray &h)
+{
+	const int i = h.idx / h.ns, j = h.idx - i * h.ns;
+	Ox9Surf s;
+	s.rop = h.org;
+	s.ron = h.dir;
+	s.rod = 1.0f;
+	s.rot = 0.0f;
+	s.obj = -1;
+	s.flat = 0;
+	const float3 one = f3(1.0f);
+	Ox9Ray c;
+	const bool ok = ox9Spawn(T, h, s, OX9_AMBIENT, &one, c);
+	Ox9Ray next = h;
+	next.idx++;
+	next.nok += ok;
+	if (next.idx < h.ns * h.ns)
+		ox9Push(T, next);	/* below the sample, so it waits for the sample's tree */
+	else if (!next.nok)		/* utter failure: dumbamb */
+		T.value += h.coef * (float)(h.ns * h.ns) * params.ambval;
+	if (!ok)
+		return;
+	float x, y;
+	const float sx = T.rng.uniform(), sy = T.rng.uniform();
+	ox9Square2Disk(x, y, (j + sy) / h.ns, (i + sx) / h.ns);
+	const float zd = sqrtf(fmaxf(1.0f - x * x - y * y, 0.0f));
+	const float3 uy = cross(h.dir, h.ux);
+	c.dir = h.ux * x + uy * y + h.dir * zd;
+	normalizeLen(c.dir);
+	ox9Push(T, c);
 }
 
 /* gaussamp(): sample rough specular reflection and transmission. */
@@ -901,15 +1060,14 @@ static __device__ void ox9ShadeNormal(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s,
 		return;	/* 100% pure specular */
 	if (!(nd.specfl & OX9_SP_PURE))
 		ox9GaussSamp(T, r, s, nd);
-						/* ambient (no ambient calculation: -av) */
-	if (nd.rdiff > OX9_FTINY) {
+	if (nd.rdiff > OX9_FTINY) {		/* ambient from this side */
 		float3 ctmp = nd.mcolor * nd.rdiff;
 		if (nd.specfl & OX9_SP_RBLT)
 			ctmp += nd.scolor;
-		T.value += r.coef * ctmp * params.ambval;
+		ox9Ambient(T, r, s, ctmp, s.ron);
 	}
-	if (nd.tdiff > OX9_FTINY)
-		T.value += r.coef * nd.mcolor * ((nd.specfl & OX9_SP_TBLT) ? nd.trans : nd.tdiff) * params.ambval;
+	if (nd.tdiff > OX9_FTINY)		/* ambient from other side */
+		ox9Ambient(T, r, s, nd.mcolor * ((nd.specfl & OX9_SP_TBLT) ? nd.trans : nd.tdiff), -s.ron);
 	ox9Direct(T, r, s, nd);
 }
 
@@ -1069,36 +1227,49 @@ static __device__ void ox9Shade(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, int m
 template <bool SHADOW>
 static __device__ void ox9Evaluate(Ox9Tracer &T, const Ox9Ray &r)
 {
-	Ox9Hit hit;
-	const bool limited = r.rmax > OX9_FTINY;
 	Ox9Surf s;
-	if (ox9TraceClosest(r.org, r.dir, limited ? r.rmax : OX9_RAY_END, hit)) {
-		s.rot = hit.t;
-		s.rop = r.org + r.dir * hit.t;
-		s.ron = hit.n;
-		s.rod = -dot(r.dir, hit.n);
-		s.obj = hit.obj;
-		const Ox9Object &o = params.objects[hit.obj];
-		s.flat = o.otype == OX9_OBJ_FACE || o.otype == OX9_OBJ_RING;
-		if (r.lengthen)
-			T.length += s.rot;
-		ox9Shade<SHADOW>(T, r, s, o.material);
-		return;
+	int material;
+	if (!SHADOW && r.kind == OX9_IRRAD) {	/* rayirrad(): pretend we hit a Lambertian surface */
+		s.rot = 1e-5f;
+		s.rop = r.org + r.dir * s.rot;
+		s.ron = -r.dir;
+		s.rod = 1.0f;
+		s.obj = -1;
+		s.flat = 0;
+		T.length = s.rot;
+		material = params.lamb;
+	} else {
+		Ox9Hit hit;
+		const bool limited = r.rmax > OX9_FTINY;
+		if (ox9TraceClosest(r.org, r.dir, limited ? r.rmax : OX9_RAY_END, hit)) {
+			s.rot = hit.t;
+			s.rop = r.org + r.dir * hit.t;
+			s.ron = hit.n;
+			s.rod = -dot(r.dir, hit.n);
+			s.obj = hit.obj;
+			const Ox9Object &o = params.objects[hit.obj];
+			s.flat = o.otype == OX9_OBJ_FACE || o.otype == OX9_OBJ_RING;
+			if (r.lengthen)
+				T.length += s.rot;
+			material = o.material;
+		} else {
+			if (r.lengthen)
+				T.length += OX9_FHUGE;
+			if (limited)
+				return;	/* hit the aft clipping plane */
+			const int sn = ox9SourceHit(r);
+			if (sn < 0)
+				return;
+			s.rot = OX9_FHUGE;
+			s.rop = r.org + r.dir * OX9_FHUGE;
+			s.ron = -r.dir;
+			s.rod = 1.0f;
+			s.obj = -1;
+			s.flat = 0;
+			material = params.sources[sn].material;
+		}
 	}
-	if (r.lengthen)
-		T.length += OX9_FHUGE;
-	if (limited)
-		return;	/* hit the aft clipping plane */
-	const int sn = ox9SourceHit(r);
-	if (sn < 0)
-		return;
-	s.rot = OX9_FHUGE;
-	s.rop = r.org + r.dir * OX9_FHUGE;
-	s.ron = -r.dir;
-	s.rod = 1.0f;
-	s.obj = -1;
-	s.flat = 0;
-	ox9Shade<SHADOW>(T, r, s, params.sources[sn].material);
+	ox9Shade<SHADOW>(T, r, s, material);	/* one call site: it is inlined */
 }
 
 /* Evaluate pending rays until the stack is back down to base entries. */
@@ -1112,6 +1283,12 @@ static __device__ void ox9RunLoop(Ox9Tracer &T, int base)
 			return;
 		}
 		const Ox9Ray next = T.stack[--T.sp];
+		if constexpr (!SHADOW) {
+			if (next.kind == OX9_HEMI) {
+				ox9AmbientSample(T, next);
+				continue;
+			}
+		}
 		ox9Evaluate<SHADOW>(T, next);
 	}
 }
@@ -1142,20 +1319,14 @@ static __device__ void ox9TraceTree(Ox9Tracer &T, float3 org, float3 dir, float 
 	r.rlvl = 0;
 	r.rsrc = -1;
 	r.lengthen = 1;
+	r.adepth = 0;
+	r.kind = OX9_RAY;
 
-	if (irrad) {	/* rayirrad(): pretend we hit a Lambertian surface */
-		Ox9Surf s;
-		s.rot = 1e-5f;
-		s.rop = org + dir * s.rot;
-		s.ron = -dir;
-		s.rod = 1.0f;
-		s.obj = -1;
-		s.flat = 0;
-		T.length = s.rot;
+	if (irrad) {
+		r.kind = OX9_IRRAD;
 		r.lengthen = 0;
-		ox9ShadeNormal(T, r, s, params.materials[params.lamb]);
-	} else
-		ox9Push(T, r);
+	}
+	ox9Push(T, r);
 
 	ox9RunLoop<false>(T, 0);
 	if (T.overflow)

@@ -60,9 +60,15 @@ void computeOptix(const size_t width, const size_t height, const unsigned int im
 		error(USER, "Number of points is zero or not set.");
 	if (size > 0xffffffffu)
 		error(USER, "too many rays for one GPU launch");
-	if (ambounce > 0)
-		error(USER, "-ab > 0 is not yet supported by the OptiX 9 backend (port phase 3); "
-			"use -ab 0, or -g- to run on the CPU");
+	if (ambounce > 0 && ambdiv > 0) {
+		if (ambacc > FTINY)
+			error(USER, "-ab > 0 with -aa > 0 needs the irradiance cache, which the OptiX 9 "
+				"backend does not have yet (port phase 6); use -aa 0 for brute-force sampling, "
+				"or -g- to run on the CPU");
+		if (ambssamp > 0)
+			error(WARNING, "the OptiX 9 backend does not super-sample the ambient "
+				"hemisphere; results are as with -as 0");
+	}
 
 	ox9CreateContext(&ctx);
 	ox9SceneBuild(&ctx, &scene);
