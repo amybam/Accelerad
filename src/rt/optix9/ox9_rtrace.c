@@ -51,8 +51,6 @@ void computeOptix(const size_t width, const size_t height, const unsigned int im
 	Ox9Buffer ray_buffer;
 	Ox9LaunchParams params;
 	Ox9RayData *data;
-	OptixModule module;
-	unsigned int hit_groups[2];
 	const size_t size = width * height;
 	size_t i;
 
@@ -60,29 +58,11 @@ void computeOptix(const size_t width, const size_t height, const unsigned int im
 		error(USER, "Number of points is zero or not set.");
 	if (size > 0xffffffffu)
 		error(USER, "too many rays for one GPU launch");
-	if (ambounce > 0 && ambdiv > 0) {
-		if (ambacc > FTINY)
-			error(USER, "-ab > 0 with -aa > 0 needs the irradiance cache, which the OptiX 9 "
-				"backend does not have yet (port phase 6); use -aa 0 for brute-force sampling, "
-				"or -g- to run on the CPU");
-		if (ambssamp > 0)
-			error(WARNING, "the OptiX 9 backend does not super-sample the ambient "
-				"hemisphere; results are as with -as 0");
-	}
+	ox9CheckSettings();
 
 	ox9CreateContext(&ctx);
 	ox9SceneBuild(&ctx, &scene);
-
-	/* Pipeline: one ray type; hit group record 0 for triangles, 1 for custom primitives */
-	ox9PipelineInit(&pipe, &ctx, 0u);
-	module = ox9LoadModule(&pipe, "ox9_rtrace");
-	ox9SetRaygen(&pipe, module, "__raygen__rtrace");
-	ox9SetException(&pipe, module, "__exception__all");
-	ox9SetMiss(&pipe, OX9_RAY_RADIANCE, module, "__miss__radiance");
-	hit_groups[0] = ox9AddHitgroup(&pipe, module, "__closesthit__triangle", NULL, NULL, NULL, NULL);
-	hit_groups[1] = ox9AddHitgroup(&pipe, module, "__closesthit__custom", NULL, NULL, module, "__intersection__custom");
-	ox9PipelineLink(&pipe, 1u);	/* ray trees are walked iteratively in ray generation */
-	ox9BuildSbt(&pipe, 2u, hit_groups, NULL);
+	ox9TracePipeline(&ctx, &pipe);
 
 	/* Rays */
 	data = (Ox9RayData *)malloc(sizeof(Ox9RayData) * size);

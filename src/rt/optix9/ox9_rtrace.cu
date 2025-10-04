@@ -29,6 +29,7 @@ extern "C" __global__ void __raygen__rtrace()
 
 	Ox9Tracer T;
 	T.rng.init(index, params.seed);
+	T.index = index;
 	ox9TraceTree(T, ray.origin, ray.dir, ray.max > OX9_FTINY ? ray.max : 0.0f, params.imm_irrad != 0);
 
 	ray.val = T.value;

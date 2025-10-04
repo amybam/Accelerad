@@ -142,13 +142,16 @@ struct Ox9Ray {
 	 * samples takes one stack entry. A hemisphere keeps the surface point in
 	 * org, the surface normal in dir and the sample coefficient in coef. */
 	int kind;
-	int ns, idx, nok;	/* hemisphere: divisions per axis, next sample, samples spawned */
+	int ns, idx, nok;	/* hemisphere: divisions per axis, next sample, samples spawned;
+					 * mark: ns is the contribution bin, -1 for none */
 	float3 ux;		/* hemisphere: tangent axis */
+	float sbase;	/* dist where the shadow-ray chain began (for Ts) */
 };
 
 #define OX9_RAY		0
 #define OX9_HEMI	1
 #define OX9_IRRAD	2	/* root of -I: evaluated without tracing */
+#define OX9_MARK	3	/* rcontrib -V: end of a tracked ray's tree; coef holds the saved root value */
 
 /* Closest hit filled in by the hit programs. */
 struct Ox9Hit {
@@ -165,6 +168,7 @@ struct Ox9Surf {
 	float rot;		/* distance */
 	int obj;		/* object index, -1 for a distant source */
 	int flat;		/* isflat(ro->otype) */
+	int nocontrib;	/* m_light() zeroed the ray's rcoef: rcontrib adds nothing */
 };
 
 struct Ox9Tracer {
@@ -173,6 +177,7 @@ struct Ox9Tracer {
 	float3 value;		/* root ray value (rcol) */
 	float length;		/* root effective length (rxt) */
 	unsigned int traced;
+	unsigned int index;	/* launch index (row of the rcontrib output) */
 	Ox9Rng rng;
 	bool overflow;
 };
@@ -221,6 +226,7 @@ static __device__ bool ox9Spawn(Ox9Tracer &T, const Ox9Ray &p, const Ox9Surf &s,
 	c.lengthen = 0;
 	c.adepth = p.adepth;
 	c.kind = OX9_RAY;
+	c.sbase = p.sbase;
 	if (c.weight <= 0.0f)
 		return false;
 	if (!(c.crtype & OX9_SHADOW)) {
@@ -381,15 +387,19 @@ static __device__ int ox9ShadeLight(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, c
 	const bool glowlimit = m.type == OX9_MAT_GLOW && m.arg[3] >= -OX9_FTINY;
 						/* check for over-counting (badcomponent) */
 	if ((r.crtype & (OX9_AMBIENT | OX9_SPECULAR)) &&
-			!(shadow || s.rod < 0.0f || (glowlimit && s.rot > m.arg[3])))
+			!(shadow || s.rod < 0.0f || (glowlimit && s.rot > m.arg[3]))) {
+		s.nocontrib = 1;
 		return -1;
+	}
 	const Ox9Source *src = r.rsrc >= 0 ? &params.sources[r.rsrc] : NULL;
 	const bool aimed_here = src && (s.obj < 0 || src->obj == s.obj);	/* misses only see the aimed source */
 						/* wrongsource */
 	if (src && !aimed_here) {
 		const bool illumblock = !(src->sflags & OX9_SVIRTUAL) && s.rod > 0.0f && src->weak;
-		if (m.type != OX9_MAT_ILLUM || illumblock)
+		if (m.type != OX9_MAT_ILLUM || illumblock) {
+			s.nocontrib = 1;
 			return -1;
+		}
 	}
 						/* check for passed illum */
 	if (m.type == OX9_MAT_ILLUM && (!src || !aimed_here || (src->sflags & OX9_SVIRTUAL))) {
@@ -399,8 +409,10 @@ static __device__ int ox9ShadeLight(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, c
 		return -1;
 	}
 						/* check for invisibility (srcignore) */
-	if (!(params.directvis || shadow || (glowlimit && r.dist + s.rot > m.arg[3])))
+	if (!(params.directvis || shadow || (glowlimit && r.dist + s.rot > m.arg[3]))) {
+		s.nocontrib = 1;
 		return -1;
+	}
 	if (s.rod < 0.0f)	/* behind */
 		return -1;
 	if (m.type == OX9_MAT_SPOT &&
@@ -724,6 +736,9 @@ static __device__ void ox9Direct(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf &s
 			sr.rlvl = r.rlvl + 1;
 			sr.rsrc = sn;
 			sr.lengthen = 0;
+			sr.adepth = r.adepth;
+			sr.kind = OX9_RAY;
+			sr.sbase = sr.dist;
 			/* Trace the shadow ray now. Shadow rays only continue through
 			 * transmitting surfaces and mirrors, one ray at a time, so this
 			 * uses at most one more stack entry however many sources there are. */
@@ -806,6 +821,7 @@ static __device__ void ox9Ambient(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf &
 		h.rsrc = -1;
 		h.lengthen = 0;
 		h.adepth = r.adepth + 1;
+		h.sbase = r.sbase;
 		h.ns = n;
 		h.idx = 0;
 		h.nok = 0;
@@ -1221,6 +1237,239 @@ static __device__ void ox9Shade(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, int m
 	}
 }
 
+/* ---- rcontrib: bin expressions and contributions ---- */
+
+/* What a bin expression can ask about the ray (func.c chanvalue(), world coordinates). */
+struct Ox9CalcRay {
+	float3 dir, ron, rop;
+	float t, rod, ts;
+	bool distant;
+};
+
+static __device__ float ox9Chan(const Ox9CalcRay &c, int n)
+{
+	switch (n) {
+	case 1: return c.dir.x;
+	case 2: return c.dir.y;
+	case 3: return c.dir.z;
+	case 4: return c.ron.x;
+	case 5: return c.ron.y;
+	case 6: return c.ron.z;
+	case 7: return c.distant ? 0.0f : c.rop.x;
+	case 8: return c.distant ? 0.0f : c.rop.y;
+	case 9: return c.distant ? 0.0f : c.rop.z;
+	case 10: return c.t;
+	case 11: return fminf(fmaxf(c.rod, -1.0f), 1.0f);
+	case 12: return 1.0f;						/* scale */
+	case 16: case 20: case 24: return 1.0f;		/* i, j, k unit vectors */
+	case 25: return c.ts;
+	default: return 0.0f;						/* origin, other axis components, (u,v) */
+	}
+}
+
+static __device__ float ox9Lib(int id, const float *a, int n)
+{
+	switch (id) {
+	case OX9_LIB_SQRT: return sqrtf(a[0]);
+	case OX9_LIB_SIN: return sinf(a[0]);
+	case OX9_LIB_COS: return cosf(a[0]);
+	case OX9_LIB_TAN: return tanf(a[0]);
+	case OX9_LIB_ASIN: return asinf(a[0]);
+	case OX9_LIB_ACOS: return acosf(a[0]);
+	case OX9_LIB_ATAN: return atanf(a[0]);
+	case OX9_LIB_ATAN2: return atan2f(a[0], a[1]);
+	case OX9_LIB_EXP: return expf(a[0]);
+	case OX9_LIB_LOG: return logf(a[0]);
+	case OX9_LIB_LOG10: return log10f(a[0]);
+	case OX9_LIB_FLOOR: return floorf(a[0]);
+	case OX9_LIB_CEIL: return ceilf(a[0]);
+	case OX9_LIB_RAND: {	/* calfunc.c l_rand(), in double as there */
+		double x = a[0];
+		x *= 1.0 / (1.0 + x * x) + 2.71828182845904;
+		x += .785398163397447 - floor(x);
+		x = 1e5 / x;
+		return (float)(x - floor(x));
+	}
+	case OX9_LIB_ERF: return erff(a[0]);
+	case OX9_LIB_ERFC: return erfcf(a[0]);
+	case OX9_LIB_MIN: case OX9_LIB_MAX: {
+		float v = a[0];
+		for (int i = 1; i < n; i++)
+			v = id == OX9_LIB_MIN ? fminf(v, a[i]) : fmaxf(v, a[i]);
+		return v;
+	}
+	default: return 0.0f;
+	}
+}
+
+/* Run a compiled bin expression (ox9_calc.c). Returns -1 (no bin) if it
+ * nests too deeply. */
+static __device__ float ox9CalcRun(int pc, const Ox9CalcRay &c)
+{
+	enum { NSTACK = 192, NFRAME = 160, NARGS = 256 };	/* reinhart.cal recurses once per row: 7*MF+1 */
+	struct Frame { int ret, argbase, nargs, slot; };
+	float st[NSTACK];
+	Frame fr[NFRAME];
+	float args[NARGS];
+	float vcache[OX9_CALC_VARS];
+	unsigned long long vset = 0ull;
+	int sp = 0, fp = 0, ap = 0;
+	const Ox9Op *code = params.contrib_code;
+
+	for (unsigned int steps = 0; steps < 1000000u; steps++) {
+		const Ox9Op op = code[pc++];
+		if (sp >= NSTACK - 1)
+			break;
+		switch (op.op) {
+		case OX9_OP_END:
+			return sp ? st[sp - 1] : -1.0f;
+		case OX9_OP_NUM:
+			st[sp++] = op.f;
+			break;
+		case OX9_OP_CHAN:
+			st[sp++] = ox9Chan(c, op.a);
+			break;
+		case OX9_OP_ARG:
+			st[sp++] = fp && op.a <= fr[fp - 1].nargs ? args[fr[fp - 1].argbase + op.a - 1] : 0.0f;
+			break;
+		case OX9_OP_NEG:
+			st[sp - 1] = -st[sp - 1];
+			break;
+		case OX9_OP_ADD: sp--; st[sp - 1] += st[sp]; break;
+		case OX9_OP_SUB: sp--; st[sp - 1] -= st[sp]; break;
+		case OX9_OP_MUL: sp--; st[sp - 1] *= st[sp]; break;
+		case OX9_OP_DIV:
+			sp--;
+			st[sp - 1] = st[sp] == 0.0f ? 0.0f : st[sp - 1] / st[sp];
+			break;
+		case OX9_OP_POW: {
+			sp--;
+			const float v = powf(st[sp - 1], st[sp]);
+			st[sp - 1] = isfinite(v) ? v : 0.0f;
+			break;
+		}
+		case OX9_OP_LIB: {
+			const float v = ox9Lib(op.b, &st[sp - op.a], op.a);
+			sp -= op.a;
+			st[sp++] = isfinite(v) ? v : 0.0f;	/* domain and range errors give 0 */
+			break;
+		}
+		case OX9_OP_JMP:
+			pc = op.a;
+			break;
+		case OX9_OP_JLE0:
+			if (!(st[--sp] > 0.0f))
+				pc = op.a;
+			break;
+		case OX9_OP_SELECT: {
+			const float v = st[--sp];
+			const int n = (int)(v + 0.5f), narg = op.a;
+			const int end = code[pc + narg - 1].a;
+			if (v < -0.5f || n >= narg) {
+				st[sp++] = 0.0f;
+				pc = end;
+			} else if (n == 0) {
+				st[sp++] = (float)(narg - 1);
+				pc = end;
+			} else
+				pc = code[pc + n - 1].a;
+			break;
+		}
+		case OX9_OP_VAR:
+			if ((vset >> op.a) & 1ull)
+				st[sp++] = vcache[op.a];
+			else {
+				if (fp >= NFRAME)
+					goto overflow;
+				fr[fp++] = { pc, ap, 0, op.a };
+				pc = op.b;
+			}
+			break;
+		case OX9_OP_CALL:
+			if (fp >= NFRAME || ap + op.a > NARGS)
+				goto overflow;
+			for (int i = 0; i < op.a; i++)
+				args[ap + i] = st[sp - op.a + i];
+			sp -= op.a;
+			fr[fp++] = { pc, ap, op.a, -1 };
+			ap += op.a;
+			pc = op.b;
+			break;
+		case OX9_OP_RET: {
+			const Frame f = fr[--fp];
+			if (f.slot >= 0) {
+				vcache[f.slot] = st[sp - 1];
+				vset |= 1ull << f.slot;
+			}
+			ap = f.argbase;
+			pc = f.ret;
+			break;
+		}
+		case OX9_OP_UNDEF:
+			ox9RecordException(OX9_EXC_UNDEF);
+			return -1.0f;
+		default:
+			return -1.0f;
+		}
+	}
+overflow:
+	ox9RecordException(OX9_EXC_CALC);
+	return -1.0f;
+}
+
+/* Tracked modifier (cmod) of the surface or distant source a ray reached, as
+ * trace_contrib() in rcontrib.c selects it; -1 if none. */
+static __device__ int ox9TrackedHit(const Ox9Ray &r, const Ox9Surf &s, int sn)
+{
+	int cm;
+	if (s.obj >= 0)
+		cm = params.objects[s.obj].cmod;
+	else if (sn >= 0)
+		cm = params.sources[sn].cmod;
+	else
+		return -1;
+	if (cm >= 0 && r.rsrc >= 0) {		/* shadow ray not on its source? */
+		const Ox9Source &src = params.sources[r.rsrc];
+		if (s.obj >= 0 ? src.obj != s.obj : src.robj != params.sources[sn].robj)
+			return -1;
+	}
+	return cm;
+}
+
+/* Output bin for modifier cm, or -1 if the expression rejects the ray. */
+static __device__ int ox9ContribBin(int cm, const Ox9Ray &r, const Ox9Surf &s)
+{
+	const Ox9Modifier &m = params.contrib_mods[cm];
+	float b = 0.0f;
+	if (m.entry >= 0) {
+		Ox9CalcRay c;
+		c.dir = r.dir;
+		c.ron = s.ron;
+		c.rop = s.rop;
+		c.t = r.dist + s.rot;
+		c.rod = s.rod;
+		c.ts = (r.crtype & OX9_SHADOW) ? r.dist - r.sbase + s.rot : s.rot;
+		c.distant = s.rot >= OX9_FHUGE * 0.99f;
+		b = ox9CalcRun(m.entry, c);
+	}
+	if (!(b > -0.5f))
+		return -1;	/* silently ignore negatives */
+	const int bn = (int)(b + 0.5f);
+	if (bn >= m.nbins) {
+		atomicAdd(params.bad_bins, 1u);
+		return -1;
+	}
+	return m.start_bin + bn;
+}
+
+static __forceinline__ __device__ void ox9AddContrib(const Ox9Tracer &T, int bin, float3 v)
+{
+	float3 &out = params.contrib[(size_t)T.index * params.contrib_bins + bin];
+	out.x += v.x;
+	out.y += v.y;
+	out.z += v.z;
+}
+
 /* ---- Evaluating a ray tree ---- */
 
 /* Trace one pending ray and shade what it finds. */
@@ -1228,7 +1477,7 @@ template <bool SHADOW>
 static __device__ void ox9Evaluate(Ox9Tracer &T, const Ox9Ray &r)
 {
 	Ox9Surf s;
-	int material;
+	int material, sn = -1;
 	if (!SHADOW && r.kind == OX9_IRRAD) {	/* rayirrad(): pretend we hit a Lambertian surface */
 		s.rot = 1e-5f;
 		s.rop = r.org + r.dir * s.rot;
@@ -1257,7 +1506,7 @@ static __device__ void ox9Evaluate(Ox9Tracer &T, const Ox9Ray &r)
 				T.length += OX9_FHUGE;
 			if (limited)
 				return;	/* hit the aft clipping plane */
-			const int sn = ox9SourceHit(r);
+			sn = ox9SourceHit(r);
 			if (sn < 0)
 				return;
 			s.rot = OX9_FHUGE;
@@ -1269,7 +1518,32 @@ static __device__ void ox9Evaluate(Ox9Tracer &T, const Ox9Ray &r)
 			material = params.sources[sn].material;
 		}
 	}
+	/* rcontrib: trace_contrib() runs after the ray is evaluated. With -V the
+	 * contribution is the value of the ray's whole tree, so a mark below the
+	 * children collects it when they are done. */
+	const int cm = params.contrib_bins && r.kind != OX9_IRRAD ? ox9TrackedHit(r, s, sn) : -1;
+	int mark = -1;
+	if (cm >= 0 && params.contrib_value && T.sp < OX9_STACK) {
+		Ox9Ray m;
+		m.kind = OX9_MARK;
+		m.coef = T.value;
+		m.ns = -1;
+		mark = T.sp;
+		ox9Push(T, m);
+		T.value = f3(0.0f);
+	}
+	s.nocontrib = 0;
 	ox9Shade<SHADOW>(T, r, s, material);	/* one call site: it is inlined */
+	if (cm >= 0 && s.nocontrib) {
+		if (mark >= 0)
+			T.stack[mark].ns = -1;	/* nothing to add */
+	} else if (cm >= 0) {
+		const int bin = ox9ContribBin(cm, r, s);	/* after shading, which may flip the surface */
+		if (mark >= 0)
+			T.stack[mark].ns = bin;
+		else if (bin >= 0)
+			ox9AddContrib(T, bin, r.coef);
+	}
 }
 
 /* Evaluate pending rays until the stack is back down to base entries. */
@@ -1283,6 +1557,13 @@ static __device__ void ox9RunLoop(Ox9Tracer &T, int base)
 			return;
 		}
 		const Ox9Ray next = T.stack[--T.sp];
+		if (next.kind == OX9_MARK) {	/* a tracked ray's tree is done (-V) */
+			T.traced--;
+			if (next.ns >= 0)
+				ox9AddContrib(T, next.ns, T.value);
+			T.value = next.coef + T.value;
+			continue;
+		}
 		if constexpr (!SHADOW) {
 			if (next.kind == OX9_HEMI) {
 				ox9AmbientSample(T, next);
@@ -1321,6 +1602,7 @@ static __device__ void ox9TraceTree(Ox9Tracer &T, float3 org, float3 dir, float 
 	r.lengthen = 1;
 	r.adepth = 0;
 	r.kind = OX9_RAY;
+	r.sbase = 0.0f;
 
 	if (irrad) {
 		r.kind = OX9_IRRAD;

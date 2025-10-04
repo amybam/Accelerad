@@ -11,8 +11,8 @@ develops. This branch ports Accelerad's GPU code to the OptiX 7+ API
 | P1 | Build system, OptiX 9 host layer, rtrace launch scaffold | **done** |
 | P2 | rtrace direct lighting: geometry, materials, sources, sky functions, `-I`/`-i` | **done** |
 | P3 | Brute-force ambient (`-aa 0 -ab N`) | **done** |
-| P4 | rcontrib | next |
-| P5 | rpict | |
+| P4 | rcontrib | **done** |
+| P5 | rpict | next |
 | P6 | Irradiance cache (k-means, adaptive seeding) | |
 | P7 | Performance, packaging | |
 
@@ -22,8 +22,8 @@ to about 1e-6 relative. With
 sampling, as Radiance does without an irradiance cache; those results agree
 with `-g-` statistically. `-ab` above 0 with
 `-aa` above 0 (the irradiance cache, rtrace's default) stops with an error
-that suggests `-aa 0` or `-g-`. rpict and rcontrib report that they are not
-ported yet.
+that suggests `-aa 0` or `-g-`. `rcontrib -g+` runs on the GPU (P4, below);
+rpict reports that it is not ported yet.
 
 What the GPU handles in P2:
 
@@ -48,6 +48,30 @@ computes as with `-as 0`, so use `-as 0` on the CPU for a like-for-like
 comparison) and no sample-collision test (`ambcollision()`). On a small
 room, 100,000 `-ab 2 -ad 1024 -I` points take 2.3 s on an RTX 5070, about 64
 times one CPU core.
+
+rcontrib (P4): rays are traced as by rtrace. Wherever a ray reaches a
+surface or distant source with a tracked modifier (`-m`, `-M`), the device
+evaluates the modifier's bin expression and adds the ray's coefficient (or,
+with `-V`, the value of its whole ray tree) to that bin of the ray's output
+row, as `trace_contrib()` does: shadow rays count only on their own source,
+and rays that `m_light()` discards (ambient rays reaching a light, wrong
+source, `-dv-`) add nothing. The host then passes each row to rcontrib's
+own accumulation and output code (`-c`, `-o`, `-f` formats, `-x`/`-y`);
+`-c` and zero-direction rays are tested against the CPU. Bin expressions (`-b` with `-f`,
+`-e`, `-p`) are compiled per modifier, with its parameters, into a small
+stack program (`ox9_calc.c`) that the device interprets: variables are
+cached per evaluation and `if()`/`select()` evaluate only the branch they
+take, as in Radiance's calc; recursion is fine to a depth of about 150
+(reinhart.cal with `MF:6` needs 43). The standard sky subdivisions
+(reinhart, reinhartb, tregenza, klems_*) give the same bins as the CPU.
+Bin expressions run in float, so a ray almost on a bin boundary can land in
+the next bin. Not supported (rcontrib stops with an error suggesting `-g-`):
+functions passed as arguments, `arg()`, and the noise and prism functions.
+An undefined name stops rcontrib only if it is evaluated, as on the CPU.
+Ambient follows the P3 rules; rcontrib forces `-aa 0 -as 0` anyway. On the
+lights room with sun and sky, 100,000 `-I -ab 2 -ad 1024` sensors with 146
+Reinhart sky bins plus two light modifiers take 27 s on an RTX 5070, about
+33 times one CPU core.
 
 Not yet handled (rtrace warns "no GPU support for ..." and the object or
 modifier contributes nothing): meshes, instances, textures and any other
@@ -90,6 +114,7 @@ device, compiler and cache messages.
 | `src/rt/optix9/ox9_radiance.cuh` | device port of Radiance's ray tree: `rayorigin`, `raytrans`, `m_normal`, `m_glass`, `m_mirror`, `m_light`, `direct`, source partitioning, sky functions |
 | `src/rt/optix9/ox9_device.h`, `*.cu` | device programs |
 | `src/rt/optix9/ox9_rtrace.c`, `ox9_rpict.c`, `ox9_rcontrib.c` | tool entry points (`computeOptix`, `renderOptix`, `contribOptix`) |
+| `src/rt/optix9/ox9_calc.c` | rcontrib bin expressions compiled to device stack programs |
 | `src/rt/optix_*.c`, `src/rt/*.cu` | original OptiX 6 code, kept as the reference for the port (built only with `ACCELERAD_GPU=OPTIX6`) |
 
 ## Design notes
@@ -113,8 +138,8 @@ device, compiler and cache messages.
   (the `-I` root included), and source partitions come from an iterator
   rather than a callback. With several call sites the module took 217 s to
   compile on first use instead of 5 s.
-- The GPU build calls `marksources()` (the OptiX 6 build skipped it and
-  built its own light list) and uploads Radiance's `source[]` table as is.
+- The GPU builds of rtrace, rcontrib and rpict call `marksources()` (the
+  OptiX 6 build skipped it and built its own light list) and uploads Radiance's `source[]` table as is.
 - Polygon triangles are grown by about 2e-6 of the scene scale, because
   Radiance counts a ray through a polygon's boundary as a hit and in single
   precision such rays can slip between triangles.

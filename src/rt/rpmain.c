@@ -311,7 +311,7 @@ main(int  argc, char  *argv[])
 	          
 	ray_init_pmap();     /* PMAP: set up & load photon maps */
 
-#ifdef ACCELERAD
+#if defined(ACCELERAD) && !defined(ACCELERAD_OX9)	/* the OptiX 9 backend uses Radiance's source table */
 	if (!use_optix) /* Don't shoot rays here, since the OptiX program should handle this. */
 #endif
 	marksources();			/* find and mark sources */

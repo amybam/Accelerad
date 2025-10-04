@@ -29,6 +29,15 @@ void ox9SceneParams(const Ox9Scene *scene, Ox9LaunchParams *params);
 /* Copy Radiance's ray settings (-lw, -lr, -bv, -dv, -i, -st, -ss, -dj, -ds, -av). */
 void ox9SettingsParams(Ox9LaunchParams *params);
 
+/* rcontrib sets this before ox9SceneBuild(): the index of a tracked modifier
+ * (Ox9Object.cmod, Ox9Source.cmod), or -1. */
+extern int (*ox9TrackedModifier)(int mod);
+
+/* stop or warn about settings the backend does not support. */
+void ox9CheckSettings(void);
+/* the ray-tracing pipeline (ox9_rtrace.cu) used by rtrace and rcontrib. */
+void ox9TracePipeline(Ox9Context *ctx, Ox9Pipeline *pipe);
+
 #ifdef __cplusplus
 }
 #endif

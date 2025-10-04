@@ -180,7 +180,7 @@ if(ACCELERAD_GPU STREQUAL "OPTIX9")
 
   set(ACCELERAD_rtrace_files optix9/ox9_rtrace.c)
   set(ACCELERAD_rpict_files optix9/ox9_rpict.c)
-  set(ACCELERAD_rcontrib_files optix9/ox9_rcontrib.c)
+  set(ACCELERAD_rcontrib_files optix9/ox9_rcontrib.c optix9/ox9_calc.c optix9/ox9_calc.h)
   set(ACCELERAD_rvu_files) # rvu has no OptiX 9 port; it is built CPU-only below
 endif()
 

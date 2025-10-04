@@ -60,7 +60,7 @@ typedef struct {
 	float3 p0, p1;		/* sphere and ring: center in p0; cone: base, top */
 	float r0, r1;		/* sphere: radius in r0; cone and ring: radii */
 	float length;		/* cone: axis length */
-	float pad2;
+	int cmod;			/* rcontrib: index of the object's modifier in contrib_mods, -1 if not tracked */
 } Ox9Object;
 
 #define OX9_OF_AMBEXCL	1	/* excluded from the ambient calculation (-ae, -ai) */
@@ -109,7 +109,53 @@ typedef struct {
 	int has_spot;
 	float spot_siz, spot_flen;
 	float3 spot_aim;
+	int robj;			/* Radiance object number of the source surface (source[].so) */
+	int cmod;			/* rcontrib: tracked modifier of a distant source, -1 if none */
 } Ox9Source;
+
+/* ---- rcontrib ----
+ *
+ * Each tracked modifier (-m) owns nbins consecutive bins starting at
+ * start_bin. Its bin number comes from its -b expression, compiled by the
+ * host (ox9_calc.c) into a small stack program that ox9_radiance.cuh runs. */
+typedef struct {
+	int start_bin;
+	int nbins;
+	int entry;			/* first instruction of the bin program, -1 for bin 0 */
+	int nvars;			/* variables the program caches during one evaluation */
+} Ox9Modifier;
+
+typedef struct {
+	int op;				/* OX9_OP_* */
+	int a, b;			/* operands (meaning depends on op) */
+	float f;			/* constant */
+} Ox9Op;
+
+enum {
+	OX9_OP_END,			/* return the top of the stack as the bin value */
+	OX9_OP_NUM,			/* push f */
+	OX9_OP_CHAN,		/* push ray channel a ($1 to $27, see func.c chanvalue()) */
+	OX9_OP_ARG,			/* push argument a (1-based) of the current function */
+	OX9_OP_NEG, OX9_OP_ADD, OX9_OP_SUB, OX9_OP_MUL, OX9_OP_DIV, OX9_OP_POW,
+	OX9_OP_LIB,			/* replace the top a values with library function b of them */
+	OX9_OP_JMP,			/* jump to a */
+	OX9_OP_JLE0,		/* pop; jump to a if the value is not positive (if()) */
+	OX9_OP_SELECT,		/* select() with a arguments: pop the index, then jump through the a OX9_OP_JTAB entries that follow (index 1 .. a-1, then the end) */
+	OX9_OP_JTAB,		/* jump table entry: target a */
+	OX9_OP_VAR,			/* push variable slot a, evaluating its code at b first if not yet cached */
+	OX9_OP_CALL,		/* call the function at b with the top a values as arguments */
+	OX9_OP_RET,			/* return from a function or variable evaluation */
+	OX9_OP_UNDEF		/* an undefined variable or function: fatal, as on the CPU */
+};
+
+/* Library functions for OX9_OP_LIB */
+enum {
+	OX9_LIB_SQRT, OX9_LIB_SIN, OX9_LIB_COS, OX9_LIB_TAN, OX9_LIB_ASIN, OX9_LIB_ACOS,
+	OX9_LIB_ATAN, OX9_LIB_ATAN2, OX9_LIB_EXP, OX9_LIB_LOG, OX9_LIB_LOG10, OX9_LIB_FLOOR,
+	OX9_LIB_CEIL, OX9_LIB_RAND, OX9_LIB_ERF, OX9_LIB_ERFC, OX9_LIB_MIN, OX9_LIB_MAX
+};
+
+#define OX9_CALC_VARS	64	/* variables one bin program may cache */
 
 /* Radiance ray type flags (ray.h) */
 #define OX9_PRIMARY		01
@@ -155,12 +201,22 @@ typedef struct {
 	unsigned int seed;			/* random sequence for this launch */
 	unsigned int max_rays;		/* rays traced per launch index before giving up */
 
+	/* rcontrib (contrib_bins == 0 for rtrace) */
+	float3 *contrib;			/* contrib_bins values per ray */
+	unsigned int contrib_bins;
+	int contrib_value;			/* -V: contributions rather than coefficients */
+	const Ox9Modifier *contrib_mods;
+	const Ox9Op *contrib_code;
+	unsigned int *bad_bins;		/* count of bin numbers out of range (ignored, as on the CPU) */
+
 	Ox9ErrorRecord *error;		/* device exception record, always set */
 } Ox9LaunchParams;
 
 /* User exception codes (raised with optixThrowException or recorded directly) */
 #define OX9_EXC_STACK	1		/* ray tree deeper than the tracer's stack */
 #define OX9_EXC_RAYS	2		/* ray tree larger than max_rays */
+#define OX9_EXC_CALC	3		/* bin expression nested too deeply */
+#define OX9_EXC_UNDEF	4		/* bin expression reached an undefined variable or function */
 
 #ifdef __cplusplus
 }

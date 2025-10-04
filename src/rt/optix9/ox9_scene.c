@@ -270,6 +270,8 @@ static int getMaterial(Ox9SceneBuild *b, OBJREC *m)
 
 extern OBJECT ambset[];		/* ambient.c: -ae/-ai modifiers */
 
+int (*ox9TrackedModifier)(int mod) = NULL;
+
 /* ---- Geometry ---- */
 
 static int addObject(Ox9SceneBuild *b, OBJREC *o, int material)
@@ -281,6 +283,7 @@ static int addObject(Ox9SceneBuild *b, OBJREC *o, int material)
 	x->func = -1;
 	if (ambincl != -1 && ambincl != inset(ambset, o->omod))
 		x->flags |= OX9_OF_AMBEXCL;
+	x->cmod = ox9TrackedModifier && o->omod != OVOID ? ox9TrackedModifier(o->omod) : -1;
 	b->obj_of[objndx(o)] = (int)b->objects.count - 1;
 	return (int)b->objects.count - 1;
 }
@@ -470,6 +473,8 @@ static void addSources(Ox9SceneBuild *b)
 			x.spot_siz = s->sl.s->siz;
 			x.spot_flen = s->sl.s->flen;
 		}
+		x.robj = objndx(s->so);
+		x.cmod = ox9TrackedModifier && s->so->omod != OVOID ? ox9TrackedModifier(s->so->omod) : -1;
 		if (x.obj < 0 && !((s->sflags & SDISTANT) && !(s->sflags & SVIRTUAL)))
 			objerror(s->so, WARNING, "light source surface has no GPU geometry");
 		*(Ox9Source *)arrayAdd(&b->sources) = x;
@@ -723,6 +728,38 @@ void ox9SettingsParams(Ox9LaunchParams *params)
 		d = exp(avsum / (double)navsum);
 		params->ambval.x = params->ambval.y = params->ambval.z = (float)d;
 	}
+}
+
+/* ---- Shared by rtrace and rcontrib ---- */
+
+void ox9CheckSettings(void)
+{
+	if (ambounce > 0 && ambdiv > 0) {
+		if (ambacc > FTINY)
+			error(USER, "-ab > 0 with -aa > 0 needs the irradiance cache, which the OptiX 9 "
+				"backend does not have yet (port phase 6); use -aa 0 for brute-force sampling, "
+				"or -g- to run on the CPU");
+		if (ambssamp > 0)
+			error(WARNING, "the OptiX 9 backend does not super-sample the ambient "
+				"hemisphere; results are as with -as 0");
+	}
+}
+
+void ox9TracePipeline(Ox9Context *ctx, Ox9Pipeline *pipe)
+{
+	OptixModule module;
+	unsigned int hit_groups[2];
+
+	/* One ray type; hit group record 0 for triangles, 1 for custom primitives */
+	ox9PipelineInit(pipe, ctx, 0u);
+	module = ox9LoadModule(pipe, "ox9_rtrace");
+	ox9SetRaygen(pipe, module, "__raygen__rtrace");
+	ox9SetException(pipe, module, "__exception__all");
+	ox9SetMiss(pipe, OX9_RAY_RADIANCE, module, "__miss__radiance");
+	hit_groups[0] = ox9AddHitgroup(pipe, module, "__closesthit__triangle", NULL, NULL, NULL, NULL);
+	hit_groups[1] = ox9AddHitgroup(pipe, module, "__closesthit__custom", NULL, NULL, module, "__intersection__custom");
+	ox9PipelineLink(pipe, 1u);	/* ray trees are walked iteratively in ray generation */
+	ox9BuildSbt(pipe, 2u, hit_groups, NULL);
 }
 
 void ox9SceneFree(Ox9Scene *scene)
