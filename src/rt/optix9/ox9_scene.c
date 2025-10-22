@@ -26,6 +26,7 @@
 #include "face.h"
 #include "cone.h"
 #include "source.h"
+#include "random.h"
 #include "triangulate.h"
 #include "ox9.h"
 #include "ox9_scene.h"
@@ -709,7 +710,8 @@ void ox9SettingsParams(Ox9LaunchParams *params)
 	params->specjitter = (float)specjitter;
 	params->dstrsrc = (float)dstrsrc;
 	params->srcsizerat = (float)srcsizerat;
-	params->seed = 0x9e3779b9u;
+	/* -u+: new random numbers each run, from the generator Radiance seeded with the time */
+	params->seed = rand_samp ? ((unsigned int)random() << 16) ^ (unsigned int)random() ^ 0x9e3779b9u : 0x9e3779b9u;
 	params->max_rays = 1u << 20;
 	params->ambounce = ambounce;
 	params->ambdiv = ambdiv;

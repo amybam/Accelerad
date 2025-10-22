@@ -123,7 +123,11 @@ time_t  tstart;				/* starting time */
 
 int  hres, vres;			/* resolution for this frame */
 
+#ifdef ACCELERAD_OX9
+VIEW	lastview;		/* the previous view input (motion blur in ox9_rpict.c) */
+#else
 static VIEW	lastview;		/* the previous view input */
+#endif
 
 #ifdef ACCELERAD
 void reportProgress(double percent);

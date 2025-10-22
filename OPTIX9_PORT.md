@@ -12,8 +12,8 @@ develops. This branch ports Accelerad's GPU code to the OptiX 7+ API
 | P2 | rtrace direct lighting: geometry, materials, sources, sky functions, `-I`/`-i` | **done** |
 | P3 | Brute-force ambient (`-aa 0 -ab N`) | **done** |
 | P4 | rcontrib | **done** |
-| P5 | rpict | next |
-| P6 | Irradiance cache (k-means, adaptive seeding) | |
+| P5 | rpict | **done** |
+| P6 | Irradiance cache (k-means, adaptive seeding) | next |
 | P7 | Performance, packaging | |
 
 `rtrace -g+` computes direct lighting (`-ab 0`) on the GPU and matches `-g-`
@@ -22,8 +22,8 @@ to about 1e-6 relative. With
 sampling, as Radiance does without an irradiance cache; those results agree
 with `-g-` statistically. `-ab` above 0 with
 `-aa` above 0 (the irradiance cache, rtrace's default) stops with an error
-that suggests `-aa 0` or `-g-`. `rcontrib -g+` runs on the GPU (P4, below);
-rpict reports that it is not ported yet.
+that suggests `-aa 0` or `-g-`. `rcontrib -g+` (P4) and `rpict -g+` (P5) run on
+the GPU too; see below.
 
 What the GPU handles in P2:
 
@@ -72,6 +72,22 @@ Ambient follows the P3 rules; rcontrib forces `-aa 0 -as 0` anyway. On the
 lights room with sun and sky, 100,000 `-I -ab 2 -ad 1024` sensors with 146
 Reinhart sky bins plus two light modifiers take 27 s on an RTX 5070, about
 33 times one CPU core.
+
+rpict (P5): each pixel's ray is made on the host exactly as `pixvalue()`
+makes it (`viewray()` for every view type, `-vo`/`-va` clipping, `-pj`
+jitter, `-pd` depth of field, `-pm` motion blur across a `-S` sequence) and
+traced with the rtrace pipeline. The GPU traces every pixel, as `-ps 1`
+does; `-ps` and `-pt` (adaptive sampling and interpolation) are ignored.
+Sources smaller than a pixel are drawn in afterwards by Radiance's own
+`drawsources()`, as rpict does with `-dv+`. At `-ab 0 -pj 0` pictures match
+`rpict -g- -ps 1` pixel for pixel (to the RGBE step) in every view type.
+`-z` depths are the effective distance `rxt`; Radiance switches to the
+mirrored distance (`rmt`) where mirror reflection dominates a pixel, which
+the GPU does not track yet (as with rtrace `-or`/`-ox`), so depths seen in
+mirrors and through glass can differ. With `-u+` the GPU's random numbers
+change from run to run, as on the CPU. A 1920 x 1280 picture of the lights
+room takes 3.1 s at `-ab 0` (about 8 times one CPU core; start-up and the
+host's share dominate) and 6.8 s at `-ab 2 -aa 0 -ad 256` (about 120 times).
 
 Not yet handled (rtrace warns "no GPU support for ..." and the object or
 modifier contributes nothing): meshes, instances, textures and any other
