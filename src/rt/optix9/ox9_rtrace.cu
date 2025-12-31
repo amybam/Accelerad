@@ -15,27 +15,80 @@ extern "C" __global__ void __raygen__rtrace()
 {
 	const uint3 idx = optixGetLaunchIndex();
 	const uint3 dim = optixGetLaunchDimensions();
-	const unsigned int index = idx.y * dim.x + idx.x;
-	if (index >= params.ray_count)
-		return;
 
-	Ox9RayData &ray = params.rays[index];
-	if (ray.dir.x == 0.0f && ray.dir.y == 0.0f && ray.dir.z == 0.0f) {	/* bogus ray: empty record */
-		ray.val = make_float3(0.0f, 0.0f, 0.0f);
-		ray.mirror = ray.val;
-		ray.length = ray.mirrored_length = 0.0f;
+	if (params.amb_mode == OX9_AMB_REDUCE) {	/* records from hemisphere samples */
+		if (idx.x < params.amb_todo_count)
+			ox9AmbReduce(idx.x);
 		return;
 	}
 
 	Ox9Tracer T;
-	T.rng.init(index, params.seed);
-	T.index = index;
-	ox9TraceTree(T, ray.origin, ray.dir, ray.max > OX9_FTINY ? ray.max : 0.0f, params.imm_irrad != 0);
+	Ox9Ray root;
+	Ox9RayData *ray = NULL;
+	Ox9AmbSample *sample = NULL;
+	if (params.amb_mode == OX9_AMB_SAMPLE) {	/* sample idx.x of record idx.y */
+		if (idx.y >= params.amb_todo_count)
+			return;
+		const unsigned int ns2 = (unsigned int)(params.amb_ns * params.amb_ns);
+		T.rng.init(idx.y * ns2 + idx.x, params.seed);
+		T.index = idx.y * ns2 + idx.x;
+		bool ok;
+		if (!ox9AmbSampleRay(T, idx.y, idx.x, root, ok))
+			return;
+		sample = params.amb_collect ? NULL : &params.amb_samples[(size_t)idx.y * ns2 + idx.x];
+		if (!ok) {
+			if (sample) {
+				sample->ok = 0;
+				sample->v = make_float3(0.0f, 0.0f, 0.0f);
+				sample->d = 0.0f;
+				sample->p = params.amb_todo[idx.y].pos;
+			}
+			return;
+		}
+	} else {
+		const unsigned int index = idx.y * dim.x + idx.x;
+		if (index >= params.ray_count)
+			return;
+		ray = &params.rays[index];
+		if (ray->dir.x == 0.0f && ray->dir.y == 0.0f && ray->dir.z == 0.0f) {	/* bogus ray: empty record */
+			if (!params.amb_collect) {
+				ray->val = make_float3(0.0f, 0.0f, 0.0f);
+				ray->mirror = ray->val;
+				ray->length = ray->mirrored_length = 0.0f;
+			}
+			return;
+		}
+		T.rng.init(index, params.seed);
+		T.index = index;
+		root = ox9PrimaryRay(ray->origin, ray->dir, ray->max > OX9_FTINY ? ray->max : 0.0f, params.imm_irrad != 0);
+	}
 
-	ray.val = T.value;
-	ray.mirror = make_float3(0.0f, 0.0f, 0.0f);	/* -or/-ox are not supported yet */
-	ray.length = T.length;
-	ray.mirrored_length = T.length;
+	ox9TraceRoot(T, root);
+	if (params.amb_collect)
+		return;
+
+	if (sample) {	/* ambsample() */
+		float zd = T.length;
+		if (zd <= OX9_FTINY) {
+			sample->ok = 0;
+			sample->v = make_float3(0.0f, 0.0f, 0.0f);
+			sample->d = 0.0f;
+			sample->p = root.org;
+			return;
+		}
+		sample->ok = 1;
+		sample->v = T.value;
+		sample->d = 1.0f / zd;
+		const float zmax = 10.0f * params.cusize + 1000.0f;
+		if (zd > zmax)
+			zd = zmax;
+		sample->p = root.org + root.dir * zd;
+		return;
+	}
+	ray->val = T.value;
+	ray->mirror = make_float3(0.0f, 0.0f, 0.0f);	/* -or/-ox are not supported yet */
+	ray->length = T.length;
+	ray->mirrored_length = T.length;
 }
 
 /* ---- Hits ---- */
@@ -164,6 +217,14 @@ extern "C" __global__ void __intersection__custom()
 		return;
 	}
 	}
+}
+
+/* ---- Irradiance cache records ---- */
+
+/* Never reports a hit: it adds each record that covers the lookup point. */
+extern "C" __global__ void __intersection__ambient()
+{
+	ox9AmbIntersect();
 }
 
 /* ---- Exceptions ---- */

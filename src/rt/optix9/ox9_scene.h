@@ -38,6 +38,14 @@ void ox9CheckSettings(void);
 /* the ray-tracing pipeline (ox9_rtrace.cu) used by rtrace and rcontrib. */
 void ox9TracePipeline(Ox9Context *ctx, Ox9Pipeline *pipe);
 
+/* Irradiance cache (ox9_ambient.c). Before a launch of the trace pipeline
+ * over width x height rays in params, make the records its lookups need;
+ * does nothing without -aa > 0. Records stay for later launches until
+ * ox9AmbientFree(). ox9AmbientReport() prints statistics for -gv. */
+void ox9AmbientPrepare(Ox9Context *ctx, Ox9Pipeline *pipe, Ox9LaunchParams *params, unsigned int width, unsigned int height);
+void ox9AmbientReport(void);
+void ox9AmbientFree(void);
+
 #ifdef __cplusplus
 }
 #endif

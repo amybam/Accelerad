@@ -1,0 +1,373 @@
+/*
+ *  ox9_ambient.c - irradiance cache (-aa > 0) for the OptiX 7+ backend.
+ *
+ *  Radiance makes ambient records lazily: a lookup that finds no record
+ *  computes one on the spot. A GPU launch cannot stop to do that, so the
+ *  cache is filled before the launch that needs it, in rounds:
+ *
+ *   1. A collect launch traces the rays without direct light. Each lookup
+ *      that finds no record asks for one, keeping one request per grid cell
+ *      and normal direction, so a round makes at most one record per cell.
+ *   2. Records at level a sample their hemispheres at level a + 1, so the
+ *      same is done for those hemispheres first (recursively, a collect
+ *      launch over the hemisphere samples), down to -ab.
+ *   3. Sample launches trace the hemispheres of the requested records and
+ *      reduce launches turn the samples into records (value, Hessian radii,
+ *      gradients, leak directions) as makeambient() and doambient() do.
+ *   4. The records become custom primitives of their own acceleration
+ *      structure; the next round's lookups find them.
+ *
+ *  The grid starts at the largest record radius (-aa times maxarad) and
+ *  halves each round down to the smallest, so large smooth areas get few
+ *  records and detailed ones get more, as in Radiance. Lookups that still
+ *  find nothing in the final launch sample the hemisphere without storing a
+ *  record (counted in -gv output).
+ */
+
+#include "accelerad_copyright.h"
+
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+#include "ray.h"
+#include "ambient.h"
+#include "ox9.h"
+#include "ox9_scene.h"
+
+#include <optix_stubs.h>
+
+extern int optix_verbosity;		/* -gv, defined in renderopts.c */
+
+#define KEY_BITS		23			/* request hash table: 8M cells */
+#define REQUEST_MAX		(1u << 20)	/* records one round can ask for */
+#define SAMPLES_MAX		(1u << 23)	/* hemisphere samples per launch */
+#define MAX_ROUNDS		12			/* rounds per level and source */
+#define ROUNDS_AT_MIN	3			/* rounds at the smallest grid cell */
+
+typedef struct {
+	CUdeviceptr todo;		/* records whose hemispheres are the source, 0 for the launch's rays */
+	unsigned int count;		/* number of those records */
+	int level;				/* their level */
+	unsigned int seed;		/* their sample sequence */
+	unsigned int width, height;	/* launch size for the rays */
+} AmbSource;
+
+static struct {
+	Ox9Context *ctx;
+	Ox9LaunchParams base;	/* params for the launches that fill the cache */
+	Ox9Buffer records, aabbs;	/* capacity in .count */
+	size_t count;			/* records made (including failed ones) */
+	size_t made[64];		/* records made per level */
+	CUdeviceptr gas, ias;
+	Ox9Buffer instance;
+	OptixTraversableHandle top;
+	Ox9Buffer keys, requests, request_count, samples, misses;
+	Ox9Buffer todo[64];		/* requests being satisfied, per level */
+	unsigned int seed;
+	int warned_ns, warned_full;
+	clock_t time;
+} amb;
+
+static int cacheEnabled(void)
+{
+	return ambacc > FTINY && ambounce > 0 && ambdiv > 0;
+}
+
+/* Hemisphere divisions per axis at a level (makeambient() weight, samp_hemi()). */
+static int levelDivisions(int level)
+{
+	const double wt = pow(AVGREFL, level);
+	int n = (int)(sqrt(ambdiv * wt) + 0.5);
+	if (n < 6)
+		n = 6;
+	if (n > OX9_AMB_NS_MAX) {
+		if (!amb.warned_ns) {
+			sprintf(errmsg, "the OptiX 9 backend samples at most %d x %d ambient divisions per record",
+				OX9_AMB_NS_MAX, OX9_AMB_NS_MAX);
+			error(WARNING, errmsg);
+			amb.warned_ns = 1;
+		}
+		n = OX9_AMB_NS_MAX;
+	}
+	return n;
+}
+
+static unsigned int nextSeed(void)
+{
+	unsigned int x = amb.seed += 0x9e3779b9u;
+	x ^= x >> 16;
+	x *= 0x85ebca6bu;
+	x ^= x >> 13;
+	x *= 0xc2b2ae35u;
+	x ^= x >> 16;
+	return x;
+}
+
+/* Make sure buf holds at least count elements, keeping its contents. */
+static void growBuffer(Ox9Buffer *buf, size_t elem_size, size_t count)
+{
+	Ox9Buffer n;
+	if (buf->ptr && buf->count >= count)
+		return;
+	if (count < 2 * buf->count)
+		count = 2 * buf->count;
+	if (count < 1024u)
+		count = 1024u;
+	ox9BufferCreate(&n, elem_size, count);
+	if (buf->ptr) {
+		CUDA_CHECK(cudaMemcpy((void *)n.ptr, (const void *)buf->ptr, buf->elem_size * buf->count, cudaMemcpyDeviceToDevice));
+		ox9BufferFree(buf);
+	}
+	*buf = n;
+}
+
+/* Build one acceleration structure into newly allocated memory. */
+static OptixTraversableHandle buildAccel(const OptixBuildInput *in, CUdeviceptr *out)
+{
+	OptixAccelBuildOptions options;
+	OptixAccelBufferSizes sizes;
+	OptixTraversableHandle handle = 0;
+	CUdeviceptr temp = 0;
+
+	memset(&options, 0, sizeof(options));
+	options.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;
+	options.operation = OPTIX_BUILD_OPERATION_BUILD;
+	OX9_CHECK(optixAccelComputeMemoryUsage(amb.ctx->optix, &options, in, 1u, &sizes));
+	CUDA_CHECK(cudaMalloc((void **)&temp, sizes.tempSizeInBytes));
+	CUDA_CHECK(cudaMalloc((void **)out, sizes.outputSizeInBytes));
+	OX9_CHECK(optixAccelBuild(amb.ctx->optix, amb.ctx->stream, &options, in, 1u, temp, sizes.tempSizeInBytes,
+		*out, sizes.outputSizeInBytes, &handle, NULL, 0u));
+	CUDA_CHECK(cudaStreamSynchronize(amb.ctx->stream));
+	CUDA_CHECK(cudaFree((void *)temp));
+	return handle;
+}
+
+/* Rebuild the acceleration structure of all records: a GAS of custom
+ * primitives under a one-instance IAS, as for the scene. */
+static void buildRecords(void)
+{
+	OptixBuildInput in;
+	OptixInstance inst;
+	const unsigned int flags = OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
+
+	if (amb.gas)
+		CUDA_CHECK(cudaFree((void *)amb.gas));
+	if (amb.ias)
+		CUDA_CHECK(cudaFree((void *)amb.ias));
+	memset(&in, 0, sizeof(in));
+	in.type = OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES;
+	in.customPrimitiveArray.aabbBuffers = &amb.aabbs.ptr;
+	in.customPrimitiveArray.numPrimitives = (unsigned int)amb.count;
+	in.customPrimitiveArray.strideInBytes = sizeof(OptixAabb);
+	in.customPrimitiveArray.flags = &flags;
+	in.customPrimitiveArray.numSbtRecords = 1u;
+	memset(&inst, 0, sizeof(inst));
+	inst.transform[0] = inst.transform[5] = inst.transform[10] = 1.0f;
+	inst.visibilityMask = 255u;
+	inst.sbtOffset = 0u;		/* lookups trace with SBT offset OX9_SBT_AMBIENT */
+	inst.flags = OPTIX_INSTANCE_FLAG_NONE;
+	inst.traversableHandle = buildAccel(&in, &amb.gas);
+	if (!amb.instance.ptr)
+		ox9BufferCreate(&amb.instance, sizeof(OptixInstance), 1u);
+	ox9BufferUpload(&amb.instance, &inst);
+	memset(&in, 0, sizeof(in));
+	in.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;
+	in.instanceArray.instances = amb.instance.ptr;
+	in.instanceArray.numInstances = 1u;
+	amb.top = buildAccel(&in, &amb.ias);
+	amb.base.amb_top = amb.top;
+	amb.base.amb_records = (const Ox9AmbRecord *)amb.records.ptr;
+}
+
+/* Trace the hemispheres of count records at todo (device memory). Collect
+ * launches only look for missing records; otherwise the samples become
+ * records out_offset onward. */
+static void sampleLaunches(Ox9Pipeline *pipe, const Ox9LaunchParams *base, CUdeviceptr todo, unsigned int count,
+	int level, unsigned int seed, int collect, size_t out_offset)
+{
+	const int ns = levelDivisions(level);
+	const unsigned int ns2 = (unsigned int)(ns * ns);
+	unsigned int chunk = SAMPLES_MAX / ns2, off;
+	Ox9LaunchParams p = *base;
+
+	if (!chunk)
+		chunk = 1u;
+	if (!collect)
+		growBuffer(&amb.samples, sizeof(Ox9AmbSample), (size_t)ns2 * (count < chunk ? count : chunk));
+	for (off = 0u; off < count; off += chunk) {
+		const unsigned int n = count - off < chunk ? count - off : chunk;
+		p.amb_mode = OX9_AMB_SAMPLE;
+		p.amb_collect = collect;
+		p.amb_todo = (const Ox9AmbRequest *)todo + off;
+		p.amb_todo_count = n;
+		p.amb_ns = ns;
+		p.amb_samples = (Ox9AmbSample *)amb.samples.ptr;
+		p.seed = seed ^ (off / chunk + 1u) * 0x27d4eb2fu;	/* the same for collect and make */
+		ox9Launch(pipe, &p, ns2, n, 1u);
+		if (!collect) {
+			p.amb_mode = OX9_AMB_REDUCE;
+			p.amb_out = (Ox9AmbRecord *)amb.records.ptr + out_offset + off;
+			p.amb_aabbs = (OptixAabb *)amb.aabbs.ptr + out_offset + off;
+			ox9Launch(pipe, &p, n, 1u, 1u);
+		}
+	}
+}
+
+/* Find where lookups miss records, one request per cell; returns how many. */
+static unsigned int collect(Ox9Pipeline *pipe, const AmbSource *src, float cell)
+{
+	Ox9LaunchParams p = amb.base;
+	unsigned int count = 0u;
+
+	ox9BufferClear(&amb.keys);
+	ox9BufferClear(&amb.request_count);
+	p.amb_cell = cell;
+	p.amb_keys = (unsigned long long *)amb.keys.ptr;
+	p.amb_key_mask = (1u << KEY_BITS) - 1u;
+	p.amb_requests = (Ox9AmbRequest *)amb.requests.ptr;
+	p.amb_request_count = (unsigned int *)amb.request_count.ptr;
+	p.amb_request_max = REQUEST_MAX;
+	if (!src->todo) {
+		p.amb_mode = OX9_AMB_RAYS;
+		p.amb_collect = 1;
+		ox9Launch(pipe, &p, src->width, src->height, 1u);
+	} else
+		sampleLaunches(pipe, &p, src->todo, src->count, src->level, src->seed, 1, 0u);
+	ox9BufferDownload(&amb.request_count, &count);
+	if (count > REQUEST_MAX) {
+		if (!amb.warned_full && optix_verbosity > 0) {
+			sprintf(errmsg, "irradiance cache: %u records asked for in one round; making %u\n", count, REQUEST_MAX);
+			eputs(errmsg);
+			amb.warned_full = 1;
+		}
+		count = REQUEST_MAX;
+	}
+	return count;
+}
+
+/* Make records for count requests at todo, all at one level. */
+static void makeRecords(Ox9Pipeline *pipe, CUdeviceptr todo, unsigned int count, int level, unsigned int seed)
+{
+	growBuffer(&amb.records, sizeof(Ox9AmbRecord), amb.count + count);
+	growBuffer(&amb.aabbs, sizeof(OptixAabb), amb.count + count);
+	amb.base.amb_records = (const Ox9AmbRecord *)amb.records.ptr;	/* may have moved */
+	sampleLaunches(pipe, &amb.base, todo, count, level, seed, 0, amb.count);
+	amb.count += count;
+	if (level < 64)
+		amb.made[level] += count;
+	buildRecords();
+}
+
+/* Make records until lookups at this level from src find them. */
+static void satisfy(Ox9Pipeline *pipe, int level, const AmbSource *src)
+{
+	const double wt = pow(AVGREFL, level);
+	double cell = ambacc * maxarad, hmin = ambacc * minarad / sqrt(wt);
+	int round, at_min = 0;
+
+	if (level >= 64)
+		return;
+	if (hmin > cell)
+		hmin = cell;
+	for (round = 0; round < MAX_ROUNDS; round++) {
+		const unsigned int n = collect(pipe, src, (float)cell);
+		unsigned int seed;
+		if (!n)
+			break;
+		growBuffer(&amb.todo[level], sizeof(Ox9AmbRequest), n);
+		CUDA_CHECK(cudaMemcpy((void *)amb.todo[level].ptr, (const void *)amb.requests.ptr,
+			sizeof(Ox9AmbRequest) * n, cudaMemcpyDeviceToDevice));
+		seed = nextSeed();
+		if (level + 1 < ambounce) {	/* their hemispheres need the next level */
+			AmbSource next;
+			memset(&next, 0, sizeof(next));
+			next.todo = amb.todo[level].ptr;
+			next.count = n;
+			next.level = level;
+			next.seed = seed;
+			satisfy(pipe, level + 1, &next);
+		}
+		makeRecords(pipe, amb.todo[level].ptr, n, level, seed);
+		if (cell <= hmin * 1.0001) {
+			if (++at_min >= ROUNDS_AT_MIN)
+				break;
+		} else if ((cell *= 0.5) < hmin)
+			cell = hmin;
+	}
+}
+
+void ox9AmbientPrepare(Ox9Context *ctx, Ox9Pipeline *pipe, Ox9LaunchParams *params, unsigned int width, unsigned int height)
+{
+	AmbSource src;
+	clock_t start;
+
+	if (!cacheEnabled() || params->ambacc <= FTINY)
+		return;
+	start = clock();
+	if (!amb.ctx) {			/* first use */
+		amb.ctx = ctx;
+		amb.seed = params->seed;
+		ox9BufferCreate(&amb.keys, sizeof(unsigned long long), (size_t)1u << KEY_BITS);
+		ox9BufferCreate(&amb.requests, sizeof(Ox9AmbRequest), REQUEST_MAX);
+		ox9BufferCreate(&amb.request_count, sizeof(unsigned int), 1u);
+		ox9BufferCreate(&amb.misses, sizeof(unsigned int), 1u);
+	} else if (amb.ctx != ctx)
+		error(INTERNAL, "irradiance cache used with two GPU contexts");
+
+	amb.base = *params;
+	amb.base.amb_top = amb.top;
+	amb.base.amb_records = (const Ox9AmbRecord *)amb.records.ptr;
+	amb.base.amb_misses = NULL;
+
+	memset(&src, 0, sizeof(src));
+	src.width = width;
+	src.height = height;
+	satisfy(pipe, 0, &src);
+
+	ox9BufferClear(&amb.misses);
+	params->amb_mode = OX9_AMB_RAYS;
+	params->amb_collect = 0;
+	params->amb_top = amb.top;
+	params->amb_records = (const Ox9AmbRecord *)amb.records.ptr;
+	params->amb_misses = (unsigned int *)amb.misses.ptr;
+	amb.time += clock() - start;
+}
+
+void ox9AmbientReport(void)
+{
+	unsigned int misses = 0u;
+	int i;
+
+	if (!amb.ctx || optix_verbosity <= 0)
+		return;
+	ox9BufferDownload(&amb.misses, &misses);
+	sprintf(errmsg, "irradiance cache: %lu records (", (unsigned long)amb.count);
+	for (i = 0; i < ambounce && i < 64; i++)
+		sprintf(errmsg + strlen(errmsg), "%s%lu", i ? ", " : "", (unsigned long)amb.made[i]);
+	sprintf(errmsg + strlen(errmsg), " by level) in %.3f s; %u lookups sampled without a record\n",
+		(double)amb.time / CLOCKS_PER_SEC, misses);
+	eputs(errmsg);
+}
+
+void ox9AmbientFree(void)
+{
+	int i;
+	if (!amb.ctx)
+		return;
+	ox9BufferFree(&amb.records);
+	ox9BufferFree(&amb.aabbs);
+	ox9BufferFree(&amb.keys);
+	ox9BufferFree(&amb.requests);
+	ox9BufferFree(&amb.request_count);
+	ox9BufferFree(&amb.samples);
+	ox9BufferFree(&amb.misses);
+	for (i = 0; i < 64; i++)
+		ox9BufferFree(&amb.todo[i]);
+	ox9BufferFree(&amb.instance);
+	if (amb.gas)
+		CUDA_CHECK(cudaFree((void *)amb.gas));
+	if (amb.ias)
+		CUDA_CHECK(cudaFree((void *)amb.ias));
+	memset(&amb, 0, sizeof(amb));
+}

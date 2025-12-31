@@ -80,7 +80,9 @@ void computeOptix(const size_t width, const size_t height, const unsigned int im
 	params.ray_count = (unsigned int)size;
 	params.imm_irrad = imm_irrad ? 1 : 0;
 
+	ox9AmbientPrepare(&ctx, &pipe, &params, (unsigned int)width, (unsigned int)height);
 	ox9Launch(&pipe, &params, (unsigned int)width, (unsigned int)height, 1u);
+	ox9AmbientReport();
 
 	ox9BufferDownload(&ray_buffer, data);
 	for (i = 0u; i < size; i++)
@@ -88,6 +90,7 @@ void computeOptix(const size_t width, const size_t height, const unsigned int im
 	free(data);
 
 	ox9BufferFree(&ray_buffer);
+	ox9AmbientFree();
 	ox9SceneFree(&scene);
 	ox9PipelineDestroy(&pipe);
 	ox9DestroyContext(&ctx);

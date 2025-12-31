@@ -135,7 +135,9 @@ void renderOptix(const VIEW *view, const size_t width, const size_t height, cons
 		ox9BufferUpload(&ray_buffer, data);
 		params.ray_count = (unsigned int)n;
 		params.seed ^= (unsigned int)(start / chunk + 1u) * 0x85ebca6bu + frame * 0xc2b2ae35u;	/* new random numbers per launch */
+		ox9AmbientPrepare(&ctx, &pipe, &params, (unsigned int)n, 1u);	/* records persist across frames */
 		ox9Launch(&pipe, &params, (unsigned int)n, 1u, 1u);
+		ox9AmbientReport();
 		ox9BufferDownload(&ray_buffer, data);
 		for (i = 0u; i < n; i++) {
 			setcolor(colors[start + i], data[i].val.x, data[i].val.y, data[i].val.z);
@@ -172,6 +174,7 @@ void endOptix(void)
 {
 	if (!ready)
 		return;
+	ox9AmbientFree();
 	ox9SceneFree(&scene);
 	ox9PipelineDestroy(&pipe);
 	ox9DestroyContext(&ctx);

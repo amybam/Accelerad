@@ -152,6 +152,8 @@ struct Ox9Ray {
 #define OX9_HEMI	1
 #define OX9_IRRAD	2	/* root of -I: evaluated without tracing */
 #define OX9_MARK	3	/* rcontrib -V: end of a tracked ray's tree; coef holds the saved root value */
+#define OX9_LOOKUP	4	/* irradiance cache lookup: org is the point, dir the normal, coef the
+					 * ambient coefficient (ray coef times acol), dist includes the hit */
 
 /* Closest hit filled in by the hit programs. */
 struct Ox9Hit {
@@ -190,9 +192,12 @@ static __forceinline__ __device__ bool ox9TraceClosest(const float3 &org, const 
 	hit.t = tmax;
 	if (!params.top)
 		return false;
+	const float tmin = ox9RayStart(org);
+	if (!(tmax > tmin) | !(fabsf(dir.x) + fabsf(dir.y) + fabsf(dir.z) > 0.0f))
+		return false;	/* empty interval or no direction: OptiX needs neither */
 	unsigned int p0, p1;
 	ox9PackPointer(&hit, p0, p1);
-	optixTrace(params.top, org, dir, ox9RayStart(org), tmax, 0.0f, OptixVisibilityMask(255),
+	optixTrace(params.top, org, dir, tmin, tmax, 0.0f, OptixVisibilityMask(255),
 		OPTIX_RAY_FLAG_DISABLE_ANYHIT, OX9_RAY_RADIANCE, OX9_RAY_TYPE_COUNT, OX9_RAY_RADIANCE, p0, p1);
 	return hit.obj >= 0;
 }
@@ -699,6 +704,8 @@ static __device__ bool ox9SourceSample(Ox9Tracer &T, int sn, const Ox9Part &part
 /* direct(): queue a shadow ray for every source sample with a nonzero coefficient. */
 static __device__ void ox9Direct(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf &s, const Ox9NormDat &nd)
 {
+	if (params.amb_collect)
+		return;		/* only finding where records are missing */
 	for (int sn = 0; sn < params.source_count; sn++) {
 		const Ox9Source &src = params.sources[sn];
 						/* srcskip() */
@@ -759,14 +766,14 @@ static __device__ float3 ox9Perpendicular(const float3 &n)
 }
 
 /* getperpendicular(v, n, 1): a randomly oriented unit vector perpendicular to n. */
-static __device__ float3 ox9PerpendicularRandom(Ox9Tracer &T, const float3 &n)
+static __device__ float3 ox9PerpendicularRandom(Ox9Rng &rng, const float3 &n)
 {
 	float v1[3], nv[3] = { n.x, n.y, n.z };
 	int ord[3];
-	v1[0] = 0.5f - T.rng.uniform();
-	v1[1] = 0.5f - T.rng.uniform();
-	v1[2] = 0.5f - T.rng.uniform();
-	switch ((int)(T.rng.uniform() * 6.0f)) {
+	v1[0] = 0.5f - rng.uniform();
+	v1[1] = 0.5f - rng.uniform();
+	v1[2] = 0.5f - rng.uniform();
+	switch ((int)(rng.uniform() * 6.0f)) {
 	case 0: ord[0] = 0; ord[1] = 1; ord[2] = 2; break;
 	case 1: ord[0] = 0; ord[1] = 2; ord[2] = 1; break;
 	case 2: ord[0] = 1; ord[1] = 0; ord[2] = 2; break;
@@ -791,14 +798,314 @@ static __forceinline__ __device__ float bright(float3 c)
 	return 0.265074126f * c.x + 0.670114631f * c.y + 0.064811243f * c.z;
 }
 
-/* multambient() with -aa 0: add the ambient value times acol, from a sampled
- * hemisphere (doambient() without storage) or from -av (dumbamb). The
- * hemisphere is pushed as one stack entry; ox9AmbientSample() spawns its rays. */
+/* ---- Irradiance cache lookups (ambient.c sumambient(), plugaleak()) ---- */
+
+#define OX9_AVGREFL	0.5f	/* assumed average reflectance (ambient.h) */
+#define OX9_AMB_LEAKS	16	/* records with leak directions one lookup can check */
+
+/* A lookup: the query goes to the record intersection program, which adds
+ * up the records that cover the point (or defers those that need a light
+ * leak test, which traces a ray). */
+struct Ox9AmbLookup {
+	float3 pos, nrm;
+	float rweight, maxangle;
+	int level;
+	float wsum;
+	float3 sum;
+	int nleak;
+	int leak[OX9_AMB_LEAKS];
+	float leakw[OX9_AMB_LEAKS];
+	float3 leakv[OX9_AMB_LEAKS];
+};
+
+/* Radiance quadratic(): real roots in ascending order; returns their number. */
+static __device__ int ox9Quadratic(double *r, double a, double b, double c)
+{
+	const double tiny = 1e-6;
+	int first;
+	if (a < -tiny)
+		first = 1;
+	else if (a > tiny)
+		first = 0;
+	else if (fabs(b) > tiny) {
+		r[0] = -c / b;
+		return 1;
+	} else
+		return 0;
+	b *= 0.5;
+	double disc = b * b - a * c;
+	if (disc < -tiny * tiny)
+		return 0;
+	if (disc <= tiny * tiny) {
+		r[0] = -b / a;
+		return 1;
+	}
+	disc = sqrt(disc);
+	r[first] = (-b - disc) / a;
+	r[1 - first] = (-b + disc) / a;
+	return 2;
+}
+
+/* Body of the record intersection program: sumambient() for one record. */
+static __device__ void ox9AmbIntersect()
+{
+	const unsigned int idx = optixGetPrimitiveIndex();
+	const Ox9AmbRecord &av = params.amb_records[idx];
+	Ox9AmbLookup &q = *ox9GetPrd<Ox9AmbLookup>();
+					/* ambient level test */
+	if ((av.lvl < 0) | (av.lvl > q.level) || ((av.lvl == q.level) & (av.weight < 0.9f * q.rweight)))
+		return;
+					/* direction test using unperturbed normal */
+	float d = dot(av.ndir, q.nrm);
+	if (d <= 0.0f)
+		return;
+	const float delta_r2 = 2.0f - 2.0f * d;
+	if (delta_r2 >= q.maxangle * q.maxangle)
+		return;
+					/* modified ray behind test */
+	const float3 ck0 = q.pos - av.pos;
+	d = dot(ck0, av.ndir);
+	if (d < -params.minarad * params.ambacc - 0.001f)
+		return;
+	d /= av.rad[0];
+	float delta_t2 = d * d;
+	const float aa2 = params.ambacc * params.ambacc;
+	if (delta_t2 >= aa2)
+		return;
+					/* elliptical radii test based on Hessian */
+	const float3 vdir = cross(av.ndir, av.udir);
+	const float u = dot(ck0, av.udir), v = dot(ck0, vdir);
+	d = u / av.rad[0];
+	delta_t2 += d * d;
+	d = v / av.rad[1];
+	delta_t2 += d * d;
+	if (delta_t2 >= aa2)
+		return;
+					/* extambient(): extrapolate value */
+	float e = 1.0f + dot(ck0, av.udir * av.gpos[0] + vdir * av.gpos[1]);
+	e += dot(cross(av.ndir, q.nrm), av.udir * av.gdir[0] + vdir * av.gdir[1]);
+	if (!(e > 0.05f))
+		return;
+					/* final weight (hat function) */
+	const float w = (1.0f - sqrtf(delta_r2) / q.maxangle) * (1.0f - sqrtf(delta_t2) / params.ambacc);
+	const float3 c = av.val * (e * w);
+	if (av.corral) {		/* potential light leak: test after the trace */
+		float ang = atan2f(v, u);
+		if (ang < 0.0f)
+			ang += 2.0f * OX9_PI;
+		const int bit = min((int)(ang * (16.0f / OX9_PI)), 31);
+		if ((av.corral >> bit) & 1u) {
+			if (q.nleak < OX9_AMB_LEAKS) {
+				q.leak[q.nleak] = (int)idx;
+				q.leakw[q.nleak] = w;
+				q.leakv[q.nleak] = c;
+				q.nleak++;
+			}
+			return;		/* too many to check: treat as a leak */
+		}
+	}
+	q.sum += c;
+	q.wsum += w;
+}
+
+/* plugaleak(): is there an occluder between the point and the record? */
+static __device__ bool ox9AmbLeak(const Ox9AmbRecord &av, const float3 &pos, const float3 &nrm)
+{
+	const double cost70sq = 0.1169778;	/* cos(70deg)^2 */
+	const float3 vdif = av.pos - pos;
+	const double normdot = dot(av.ndir, nrm), ndotd = dot(vdif, nrm), nadotd = dot(vdif, av.ndir);
+	double t[2];
+	if (ox9Quadratic(t, normdot * normdot - cost70sq, 2.0 * (normdot * ndotd - nadotd * cost70sq),
+			ndotd * ndotd - (double)dot(vdif, vdif) * cost70sq) != 2)
+		return true;		/* should rarely happen */
+	if (t[1] <= 1e-6)
+		return false;		/* should fail behind test */
+	float3 dir = vdif + av.ndir * (float)t[1];	/* further dist. > plane */
+	float rmax = normalizeLen(dir);
+	float3 org = pos;
+	for (int k = 0; k < 8 && rmax > OX9_FTINY; k++) {	/* short ray test */
+		Ox9Hit hit;
+		if (!ox9TraceClosest(org, dir, rmax, hit))
+			return false;
+		const int m = params.objects[hit.obj].material;
+		if (m >= 0 && !(params.materials[m].flags & OX9_MF_TRANSP))
+			return true;	/* plug light leak */
+		org = org + dir * hit.t;	/* skip invisible surface */
+		rmax -= hit.t;
+	}
+	return false;			/* seems we're OK */
+}
+
+/* sumambient() over all records: returns the weight sum and the weighted value sum. */
+static __device__ float ox9AmbLookupValue(const float3 &pos, const float3 &nrm, float rweight, int level, float3 &val)
+{
+	val = f3(0.0f);
+	if (!params.amb_top)
+		return 0.0f;
+	Ox9AmbLookup q;
+	q.pos = pos;
+	q.nrm = nrm;
+	q.rweight = rweight;
+	q.level = level;
+	q.maxangle = 10.0f * OX9_PI / 180.0f + params.ambacc;	/* 10 degrees plus ambacc radians */
+	if (rweight < 0.6f)
+		q.maxangle = (q.maxangle - 0.5f * OX9_PI) * powf(rweight, 0.13f) + 0.5f * OX9_PI;
+	q.wsum = 0.0f;
+	q.sum = f3(0.0f);
+	q.nleak = 0;
+	unsigned int p0, p1;
+	ox9PackPointer(&q, p0, p1);
+	/* a short ray from the point finds every record whose bounds hold it */
+	optixTrace(params.amb_top, pos, nrm, 0.0f, 1e-6f, 0.0f, OptixVisibilityMask(255),
+		OPTIX_RAY_FLAG_DISABLE_ANYHIT, OX9_SBT_AMBIENT, 1, OX9_RAY_RADIANCE, p0, p1);
+	for (int k = 0; k < q.nleak; k++)
+		if (!ox9AmbLeak(params.amb_records[q.leak[k]], pos, nrm)) {
+			q.sum += q.leakv[k];
+			q.wsum += q.leakw[k];
+		}
+	val = q.sum;
+	return q.wsum;
+}
+
+/* Collect: ask for a record here, one per grid cell and normal direction. */
+static __device__ void ox9AmbRequest(const Ox9Ray &r, const float3 &pos, const float3 &nrm)
+{
+	const double h = params.amb_cell;
+	const long long ix = (long long)floor(pos.x / h), iy = (long long)floor(pos.y / h), iz = (long long)floor(pos.z / h);
+	const float ax = fabsf(nrm.x), ay = fabsf(nrm.y), az = fabsf(nrm.z);
+	const int nb = ax >= ay && ax >= az ? (nrm.x < 0.0f) : ay >= az ? 2 + (nrm.y < 0.0f) : 4 + (nrm.z < 0.0f);
+	unsigned long long key = (unsigned long long)ix * 0x9E3779B97F4A7C15ull ^ (unsigned long long)iy * 0xC2B2AE3D27D4EB4Full ^
+		(unsigned long long)iz * 0x165667B19E3779F9ull ^ (unsigned long long)nb * 0x27D4EB2F165667C5ull;
+	key ^= key >> 31;	/* splitmix64 finalizer */
+	key *= 0xBF58476D1CE4E5B9ull;
+	key ^= key >> 27;
+	key *= 0x94D049BB133111EBull;
+	key ^= key >> 31;
+	if (!key)
+		key = 1ull;
+	unsigned int slot = (unsigned int)(key ^ (key >> 32)) & params.amb_key_mask;
+	for (int k = 0; k < 64; k++) {
+		const unsigned long long old = atomicCAS(&params.amb_keys[slot], 0ull, key);
+		if (old == 0ull) {
+			const unsigned int i = atomicAdd(params.amb_request_count, 1u);
+			if (i < params.amb_request_max) {
+				Ox9AmbRequest &q = params.amb_requests[i];
+				q.pos = pos;
+				q.nrm = nrm;
+				q.weight = r.weight;
+				q.rlvl = r.rlvl;
+				q.crtype = r.crtype;
+				q.level = r.adepth;
+			}
+			return;
+		}
+		if (old == key)
+			return;
+		slot = (slot + 1u) & params.amb_key_mask;
+	}
+}
+
+/* Divisions per axis of a record's hemisphere and its weight (makeambient(), samp_hemi()). */
+static __device__ int ox9AmbDivisions(float rweight, int level, float &wt)
+{
+	wt = 1.0f;
+	for (int i = level; i-- > 0; )
+		wt *= OX9_AVGREFL;
+	if (rweight < 0.1f * wt)	/* heuristic override */
+		wt = 1.25f * rweight;
+	int n = (int)(sqrtf((float)params.ambdiv * wt) + 0.5f);
+	if (n < 6)
+		n = 6;			/* minimum number of samples with -aa > 0 */
+	return min(n, params.amb_ns > 0 ? params.amb_ns : OX9_AMB_NS_MAX);
+}
+
+/* Would rayorigin() spawn an ambient sample ray from r? */
+static __forceinline__ __device__ bool ox9AmbSpawnable(const Ox9Ray &r)
+{
+	if (params.maxdepth > 0)
+		return (r.weight * OX9_AVGREFL >= params.minweight) & (r.rlvl + 1 <= params.maxdepth);
+	return !((params.maxdepth < 0) & (r.rlvl + 1 > -params.maxdepth));
+}
+
+/* Push a hemisphere of n*n samples; ox9AmbientSample() spawns them. */
+static __device__ void ox9PushHemi(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf &s, float3 normal, float3 coef, int n, float weight)
+{
+	Ox9Ray h;
+	h.kind = OX9_HEMI;
+	h.org = s.rop;
+	h.dir = normal;
+	h.ux = ox9PerpendicularRandom(T.rng, normal);
+	h.coef = coef;
+	h.weight = weight;
+	h.rmax = 0.0f;
+	h.dist = r.dist + s.rot;
+	h.crtype = r.crtype;
+	h.rlvl = r.rlvl;
+	h.rsrc = -1;
+	h.lengthen = 0;
+	h.adepth = r.adepth + 1;
+	h.sbase = r.sbase;
+	h.ns = n;
+	h.idx = 0;
+	h.nok = 0;
+	ox9Push(T, h);
+}
+
+/* multambient() with -aa > 0 for lookup entry e (popped from the stack):
+ * interpolate cached values. Where no record covers the point, a collect
+ * launch asks for one; otherwise (rare once the cache is filled) the
+ * hemisphere is sampled without storing a record. Lookups trace rays, so
+ * they run from the loop in ox9RunLoop(), not from the shading code: every
+ * optixTrace() must stay on one inlined path. */
+static __device__ void ox9AmbientCached(Ox9Tracer &T, const Ox9Ray &e)
+{
+	float3 v;
+	const float wsum = ox9AmbLookupValue(e.org, e.dir, e.weight, e.adepth, v);
+	if (wsum > OX9_FTINY) {
+		T.value += e.coef * (v * (1.0f / wsum));
+		return;
+	}
+	if (!ox9AmbSpawnable(e)) {	/* hemisphere sampling would fail: dumbamb */
+		T.value += e.coef * params.ambval;
+		return;
+	}
+	if (params.amb_collect) {
+		ox9AmbRequest(e, e.org, e.dir);
+		return;
+	}
+	if (params.amb_misses)
+		atomicAdd(params.amb_misses, 1u);
+	float wt;
+	const int n = ox9AmbDivisions(e.weight, e.adepth, wt);
+	Ox9Surf s;
+	s.rop = e.org;
+	s.ron = e.dir;
+	s.rod = 1.0f;
+	s.rot = 0.0f;		/* already in e.dist */
+	s.obj = -1;
+	s.flat = 0;
+	ox9PushHemi(T, e, s, e.dir, e.coef * (1.0f / (float)(n * n)), n, e.weight * OX9_AVGREFL);
+}
+
+/* multambient(): add the ambient value times acol, from the irradiance
+ * cache (-aa > 0), from a sampled hemisphere (doambient() without storage,
+ * -aa 0) or from -av (dumbamb). A hemisphere is pushed as one stack entry;
+ * ox9AmbientSample() spawns its rays. */
 static __device__ void ox9Ambient(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf &s, float3 acol, float3 normal)
 {
 	if ((params.ambdiv > 0) & (r.adepth < params.ambounce) &&
 			!(s.obj >= 0 && (params.objects[s.obj].flags & OX9_OF_AMBEXCL)) &&
 			bright(acol) > OX9_FTINY) {
+		if (params.ambacc > OX9_FTINY) {	/* look up the cache later, from the loop */
+			Ox9Ray e = r;
+			e.kind = OX9_LOOKUP;
+			e.org = s.rop;
+			e.dir = normal;
+			e.coef = r.coef * acol;
+			e.dist = r.dist + s.rot;
+			ox9Push(T, e);
+			return;
+		}
 		float wt = r.weight;	/* samp_hemi(): number of divisions */
 		const float d = 0.8f * intens(acol) * r.weight / ((float)params.ambdiv * params.minweight);
 		if (wt > d)
@@ -807,25 +1114,7 @@ static __device__ void ox9Ambient(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf &
 		if (n < 1)
 			n = 1;
 		const float3 acoef = acol * (1.0f / (float)(n * n));
-		Ox9Ray h;
-		h.kind = OX9_HEMI;
-		h.org = s.rop;
-		h.dir = normal;
-		h.ux = ox9PerpendicularRandom(T, normal);
-		h.coef = r.coef * acoef;
-		h.weight = r.weight * fminf(intens(acoef), 1.0f);	/* rayorigin() weight of each sample */
-		h.rmax = 0.0f;
-		h.dist = r.dist + s.rot;
-		h.crtype = r.crtype;
-		h.rlvl = r.rlvl;
-		h.rsrc = -1;
-		h.lengthen = 0;
-		h.adepth = r.adepth + 1;
-		h.sbase = r.sbase;
-		h.ns = n;
-		h.idx = 0;
-		h.nok = 0;
-		ox9Push(T, h);
+		ox9PushHemi(T, r, s, normal, r.coef * acoef, n, r.weight * fminf(intens(acoef), 1.0f));
 		return;
 	}
 	T.value += r.coef * acol * params.ambval;	/* dumbamb */
@@ -1569,6 +1858,11 @@ static __device__ void ox9RunLoop(Ox9Tracer &T, int base)
 				ox9AmbientSample(T, next);
 				continue;
 			}
+			if (next.kind == OX9_LOOKUP) {
+				T.traced--;		/* not a ray of Radiance's */
+				ox9AmbientCached(T, next);
+				continue;
+			}
 		}
 		ox9Evaluate<SHADOW>(T, next);
 	}
@@ -1580,15 +1874,23 @@ static __device__ void ox9RunShadow(Ox9Tracer &T, int base)
 	ox9RunLoop<true>(T, base);
 }
 
-/* Value of a primary ray (rtrace), or of the irradiance at its origin for -I. */
-static __device__ void ox9TraceTree(Ox9Tracer &T, float3 org, float3 dir, float rmax, bool irrad)
+/* Evaluate the tree of a root ray. */
+static __device__ void ox9TraceRoot(Ox9Tracer &T, const Ox9Ray &root)
 {
 	T.sp = 0;
 	T.value = f3(0.0f);
 	T.length = 0.0f;
 	T.traced = 0u;
 	T.overflow = false;
+	ox9Push(T, root);
+	ox9RunLoop<false>(T, 0);
+	if (T.overflow)
+		ox9RecordException(T.traced > params.max_rays ? OX9_EXC_RAYS : OX9_EXC_STACK);
+}
 
+/* A primary ray (rtrace), or the irradiance at its origin for -I. */
+static __device__ Ox9Ray ox9PrimaryRay(float3 org, float3 dir, float rmax, bool irrad)
+{
 	Ox9Ray r;
 	r.org = org;
 	r.dir = dir;
@@ -1603,14 +1905,347 @@ static __device__ void ox9TraceTree(Ox9Tracer &T, float3 org, float3 dir, float 
 	r.adepth = 0;
 	r.kind = OX9_RAY;
 	r.sbase = 0.0f;
-
 	if (irrad) {
 		r.kind = OX9_IRRAD;
 		r.lengthen = 0;
 	}
-	ox9Push(T, r);
+	return r;
+}
 
-	ox9RunLoop<false>(T, 0);
-	if (T.overflow)
-		ox9RecordException(T.traced > params.max_rays ? OX9_EXC_RAYS : OX9_EXC_STACK);
+/* ---- Making records (ambcomp.c) ---- */
+
+/* Tangent axis of record rec's hemisphere: the same in the sample and reduce launches. */
+static __device__ float3 ox9AmbAxis(unsigned int rec, const float3 &nrm)
+{
+	Ox9Rng g;
+	g.init(rec, params.seed ^ 0x2545F491u);
+	return ox9PerpendicularRandom(g, nrm);
+}
+
+/* ambsample(): sample k (row i = k / ns, column j) of record rec's
+ * hemisphere. Returns false for launch indices past the record's samples. */
+static __device__ bool ox9AmbSampleRay(Ox9Tracer &T, unsigned int rec, unsigned int k, Ox9Ray &c, bool &ok)
+{
+	const Ox9AmbRequest &q = params.amb_todo[rec];
+	float wt;
+	const int ns = ox9AmbDivisions(q.weight, q.level, wt);
+	if (k >= (unsigned int)(ns * ns))
+		return false;
+	const int i = (int)k / ns, j = (int)k - i * ns;
+	Ox9Ray p;
+	p.coef = f3(1.0f);
+	p.weight = q.weight;
+	p.rmax = 0.0f;
+	p.dist = 0.0f;
+	p.crtype = q.crtype;
+	p.rlvl = q.rlvl;
+	p.rsrc = -1;
+	p.adepth = q.level + 1;	/* rdepth++ before makeambient() */
+	p.sbase = 0.0f;
+	Ox9Surf s;
+	s.rop = q.pos;
+	s.ron = q.nrm;
+	s.rod = 1.0f;
+	s.rot = 0.0f;
+	s.obj = -1;
+	s.flat = 0;
+	const float3 rc = f3(OX9_AVGREFL);
+	ok = ox9Spawn(T, p, s, OX9_AMBIENT, &rc, c);
+	if (!ok)
+		return true;
+	c.coef = c.coef * (1.0f / OX9_AVGREFL);	/* the record keeps the incident value */
+	c.lengthen = 1;		/* T.length is the sample distance */
+	const float3 ux = ox9AmbAxis(rec, q.nrm), uy = cross(q.nrm, ux);
+	float x, y;
+	const float sx = T.rng.uniform(), sy = T.rng.uniform();
+	ox9Square2Disk(x, y, (j + sy) / ns, (i + sx) / ns);
+	const float zd = sqrtf(fmaxf(1.0f - x * x - y * y, 0.0f));
+	c.dir = ux * x + uy * y + q.nrm * zd;
+	normalizeLen(c.dir);
+	return true;
+}
+
+#define OX9_PI_D	3.14159265358979323846
+
+struct Ox9D3 { double x, y, z; };
+static __forceinline__ __device__ Ox9D3 dv(float3 a) { return { a.x, a.y, a.z }; }
+static __forceinline__ __device__ Ox9D3 dsub(Ox9D3 a, Ox9D3 b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
+static __forceinline__ __device__ double ddot3(Ox9D3 a, Ox9D3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static __forceinline__ __device__ Ox9D3 dcross(Ox9D3 a, Ox9D3 b) { return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x }; }
+static __forceinline__ __device__ double dget(const Ox9D3 &a, int i) { return i == 0 ? a.x : i == 1 ? a.y : a.z; }
+
+/* Hessian and gradient of one edge (comp_fftri(), comp_hessian(), comp_gradient()). */
+struct Ox9Edge { double h[3][3]; double g[3]; };
+
+static __device__ void ox9AmbEdge(Ox9Edge &E, const Ox9AmbSample &s0, const Ox9AmbSample &s1, Ox9D3 rop, Ox9D3 nrm, bool hess, bool grad)
+{
+	const Ox9D3 r_i = dsub(dv(s0.p), rop), r_i1 = dsub(dv(s1.p), rop), e_i = dsub(dv(s1.p), dv(s0.p));
+	const Ox9D3 rcp = dcross(r_i, r_i1);
+	const double cc = ddot3(rcp, rcp), dot_e = ddot3(e_i, e_i);
+	if (!(cc > 1e-300) | !(dot_e > 1e-300)) {	/* coincident samples */
+		for (int i = 0; i < 3; i++) {
+			E.g[i] = 0.0;
+			E.h[i][0] = E.h[i][1] = E.h[i][2] = 0.0;
+		}
+		return;
+	}
+	const double rdot_cp = 1.0 / cc;
+	const double dot_er = ddot3(e_i, r_i);
+	const double rdot_r = 1.0 / ddot3(r_i, r_i), rdot_r1 = 1.0 / ddot3(r_i1, r_i1);
+	const double I1 = acos(fmin(fmax(ddot3(r_i, r_i1) * sqrt(rdot_r * rdot_r1), -1.0), 1.0)) * sqrt(rdot_cp);
+	const double I2 = (ddot3(e_i, r_i1) * rdot_r1 - dot_er * rdot_r + dot_e * I1) * 0.5 * rdot_cp;
+	const double J2 = (0.5 * (rdot_r - rdot_r1) - dot_er * I2) / dot_e;
+	const Ox9D3 rI2_eJ2 = { I2 * r_i.x + J2 * e_i.x, I2 * r_i.y + J2 * e_i.y, I2 * r_i.z + J2 * e_i.z };
+	const Ox9D3 ncp = dcross(nrm, e_i);
+	if (grad) {
+		const double f1 = 2.0 * ddot3(nrm, rcp);
+		for (int i = 0; i < 3; i++)
+			E.g[i] = (0.5 / OX9_PI_D) * (I1 * dget(ncp, i) + f1 * dget(rI2_eJ2, i));
+	}
+	if (hess) {
+		const double d1 = rdot_r, d2 = rdot_r1, d3 = 1.0 / dot_e, d4 = dot_er;
+		const double I3 = (ddot3(e_i, r_i1) * d2 * d2 - d4 * d1 * d1 + 3.0 / d3 * I2) / (4.0 * cc);
+		const double J3 = 0.25 * d3 * (d1 * d1 - d2 * d2) - d4 * d3 * I3;
+		const double K3 = d3 * (I2 - I3 / d1 - 2.0 * d4 * J3);
+		double n1 = ddot3(nrm, rcp);
+		const double c2 = -n1 * I2;
+		n1 *= 2.0;
+		for (int i = 0; i < 3; i++)
+			for (int j = i; j < 3; j++) {	/* compose_matrix() terms */
+				const double m1 = dget(ncp, i) * dget(rI2_eJ2, j) + dget(ncp, j) * dget(rI2_eJ2, i);
+				const double m2 = 2.0 * dget(r_i, i) * dget(r_i, j);
+				const double m3 = 2.0 * dget(e_i, i) * dget(e_i, j);
+				const double m4 = dget(r_i, i) * dget(e_i, j) + dget(r_i, j) * dget(e_i, i);
+				double v = m1 + n1 * (I3 * m2 + K3 * m3 + 2.0 * J3 * m4);
+				v += c2 * (i == j);
+				E.h[i][j] = E.h[j][i] = v * (-1.0 / OX9_PI_D);
+			}
+	}
+}
+
+/* Add s0*a + s1*b + s2*c, times v, to the Hessian and gradient sums. */
+static __forceinline__ __device__ void ox9AmbAddTri(double hess[3][3], double grad[3], const Ox9Edge &a, double sa,
+	const Ox9Edge &b, double sb, const Ox9Edge &c, double sc, double v)
+{
+	for (int i = 0; i < 3; i++) {
+		grad[i] += v * (sa * a.g[i] + sb * b.g[i] + sc * c.g[i]);
+		for (int j = 0; j < 3; j++)
+			hess[i][j] += v * (sa * a.h[i][j] + sb * b.h[i][j] + sc * c.h[i][j]);
+	}
+}
+
+/* eigenvectors(): anisotropic radii and their directions from the Hessian. */
+static __device__ void ox9AmbEigen(Ox9D3 uv[2], double ra[2], double hessian[3][3])
+{
+	double hess2[2][2], evalue[2], slope1, xmag1;
+	Ox9D3 a, b;
+	a.x = hessian[0][0] * uv[0].x + hessian[0][1] * uv[0].y + hessian[0][2] * uv[0].z;
+	a.y = hessian[1][0] * uv[0].x + hessian[1][1] * uv[0].y + hessian[1][2] * uv[0].z;
+	a.z = hessian[2][0] * uv[0].x + hessian[2][1] * uv[0].y + hessian[2][2] * uv[0].z;
+	b.x = hessian[0][0] * uv[1].x + hessian[0][1] * uv[1].y + hessian[0][2] * uv[1].z;
+	b.y = hessian[1][0] * uv[1].x + hessian[1][1] * uv[1].y + hessian[1][2] * uv[1].z;
+	b.z = hessian[2][0] * uv[1].x + hessian[2][1] * uv[1].y + hessian[2][2] * uv[1].z;
+	hess2[0][0] = ddot3(uv[0], a);
+	hess2[0][1] = ddot3(uv[0], b);
+	hess2[1][0] = ddot3(uv[1], a);
+	hess2[1][1] = ddot3(uv[1], b);
+	int i = ox9Quadratic(evalue, 1.0, -hess2[0][0] - hess2[1][1], hess2[0][0] * hess2[1][1] - hess2[0][1] * hess2[1][0]);
+	if (i == 1)
+		evalue[1] = evalue[0];
+	const double tiny2 = 1e-12;
+	if (!i || ((evalue[0] = fabs(evalue[0])) <= tiny2) | ((evalue[1] = fabs(evalue[1])) <= tiny2)) {
+		ra[0] = ra[1] = params.maxarad;
+		return;
+	}
+	if (evalue[0] > evalue[1]) {
+		ra[0] = sqrt(sqrt(4.0 / evalue[0]));
+		ra[1] = sqrt(sqrt(4.0 / evalue[1]));
+		slope1 = evalue[1];
+	} else {
+		ra[0] = sqrt(sqrt(4.0 / evalue[1]));
+		ra[1] = sqrt(sqrt(4.0 / evalue[0]));
+		slope1 = evalue[0];
+	}
+	if (fabs(hess2[0][1]) <= 1e-6)
+		return;			/* uv OK as is */
+	slope1 = (slope1 - hess2[0][0]) / hess2[0][1];
+	xmag1 = sqrt(1.0 / (1.0 + slope1 * slope1));
+	b = { xmag1 * uv[0].x + slope1 * xmag1 * uv[1].x, xmag1 * uv[0].y + slope1 * xmag1 * uv[1].y, xmag1 * uv[0].z + slope1 * xmag1 * uv[1].z };
+	a = { slope1 * xmag1 * uv[0].x - xmag1 * uv[1].x, slope1 * xmag1 * uv[0].y - xmag1 * uv[1].y, slope1 * xmag1 * uv[0].z - xmag1 * uv[1].z };
+	uv[0] = a;
+	uv[1] = b;
+}
+
+/* ambcorral(): potential light leak directions. */
+static __device__ unsigned int ox9AmbCorral(const Ox9AmbSample *sa, int ns, Ox9D3 rop, const Ox9D3 uv[2], double r0, double r1)
+{
+	const double max_d = 1.0 / (params.minarad * params.ambacc + 0.001);
+	const double ang_res = 0.5 * OX9_PI_D / ns;
+	const double ang_step = ang_res / ((int)(16 / OX9_PI_D * ang_res) + 1.01);
+	double avg_d = 0.0;
+	unsigned int flgs = 0u;
+	if (ns < 8)
+		return 0u;
+	for (int i = ns * 3 / 4; i-- > ns >> 2; )	/* check distances overhead */
+		for (int j = ns * 3 / 4; j-- > ns >> 2; )
+			avg_d += sa[i * ns + j].d;
+	avg_d *= 4.0 / (ns * ns);
+	if (avg_d * r0 >= 1.0)		/* ceiling too low for corral? */
+		return 0u;
+	if (avg_d >= max_d)			/* insurance */
+		return 0u;
+	for (int i = 0; i < ns; i++)	/* else circle around perimeter */
+		for (int j = 0; j < ns; j += !i | (i == ns - 1) ? 1 : ns - 1) {
+			const Ox9AmbSample &ap = sa[i * ns + j];
+			if ((ap.d <= 1e-6f) | (ap.d >= max_d))
+				continue;	/* too far or too near */
+			const Ox9D3 vec = dsub(dv(ap.p), rop);
+			const double u = ddot3(vec, uv[0]), v = ddot3(vec, uv[1]);
+			if ((r0 * r0 * u * u + r1 * r1 * v * v) * ap.d * ap.d <= u * u + v * v)
+				continue;	/* occluder outside ellipse */
+			const double ang = (u == 0.0 && v == 0.0) ? 0.0 : atan2(v, u);
+			for (double a1 = ang - ang_res; a1 <= ang + ang_res; a1 += ang_step)
+				flgs |= 1u << ((int)(16 / OX9_PI_D * (a1 + 2. * OX9_PI_D * (a1 < 0))) & 31);
+		}
+	return flgs;
+}
+
+/* makeambient() and doambient() after sampling: one record from its samples. */
+static __device__ void ox9AmbReduce(unsigned int rec)
+{
+	const Ox9AmbRequest &q = params.amb_todo[rec];
+	Ox9AmbRecord &out = params.amb_out[rec];
+	OptixAabb &box = params.amb_aabbs[rec];
+	float wt;
+	const int ns = ox9AmbDivisions(q.weight, q.level, wt);
+	const int nn = ns * ns;
+	const Ox9AmbSample *sa = params.amb_samples + (size_t)rec * params.amb_ns * params.amb_ns;
+	out.pos = q.pos;
+	out.ndir = q.nrm;
+	out.lvl = -1;
+	out.corral = 0u;
+	box.minX = box.maxX = q.pos.x;
+	box.minY = box.maxY = q.pos.y;
+	box.minZ = box.maxZ = q.pos.z;
+
+	double acol[3] = { 0.0, 0.0, 0.0 }, bsum = 0.0;
+	int nok = 0;
+	for (int k = 0; k < nn; k++)
+		if (sa[k].ok) {
+			nok++;
+			acol[0] += sa[k].v.x;
+			acol[1] += sa[k].v.y;
+			acol[2] += sa[k].v.z;
+		}
+	if (!nok)
+		return;			/* utter failure */
+	const float3 val = make_float3((float)(acol[0] / nn), (float)(acol[1] / nn), (float)(acol[2] / nn));
+	bsum = bright(val);
+	const Ox9D3 rop = dv(q.pos), nrm = dv(q.nrm);
+	Ox9D3 uv[2];
+	const float3 ux = ox9AmbAxis(rec, q.nrm);
+	uv[0] = dv(ux);
+	uv[1] = dv(cross(q.nrm, ux));
+	double ra[2] = { 0.0, 0.0 }, pg[2] = { 0.0, 0.0 }, dg[2] = { 0.0, 0.0 };
+	bool usegrad = false;
+	if (nok == nn) {
+		/* relative brightness from here on (doambient()) */
+		double d, K;
+		if (bsum * OX9_AVGREFL > 1e-6) {
+			d = 0.99 / bsum;
+			K = 0.01;
+			usegrad = true;
+		} else {
+			d = 0.0;
+			K = 1.0;
+		}
+#define OX9_Y(n)	((double)bright(sa[n].v) * d + K)
+#define OX9_BACK(a, b, c)	(sa[a].d <= sa[b].d ? (sa[a].d <= sa[c].d ? OX9_Y(a) : OX9_Y(c)) : (sa[b].d <= sa[c].d ? OX9_Y(b) : OX9_Y(c)))
+		double hessian[3][3] = { { 0.0, 0.0, 0.0 }, { 0.0, 0.0, 0.0 }, { 0.0, 0.0, 0.0 } };
+		double gradient[3] = { 0.0, 0.0, 0.0 };
+		/* Each pair of triangles in cell (i, j) of the sample grid:
+		 * A = (i,j) (i,j+1) (i+1,j), B = (i+1,j+1) (i+1,j) (i,j+1), with
+		 * edges oriented as in ambHessian(). */
+		for (int i = 0; i < ns - 1; i++) {
+			Ox9Edge col, rowa, dia, rowb, coln;
+			ox9AmbEdge(col, sa[i * ns], sa[(i + 1) * ns], rop, nrm, true, usegrad);
+			for (int j = 0; j < ns - 1; j++) {
+				const int n00 = i * ns + j, n01 = n00 + 1, n10 = n00 + ns, n11 = n10 + 1;
+				ox9AmbEdge(rowa, sa[n00], sa[n01], rop, nrm, true, usegrad);
+				ox9AmbEdge(dia, sa[n01], sa[n10], rop, nrm, true, usegrad);
+				ox9AmbEdge(rowb, sa[n10], sa[n11], rop, nrm, true, usegrad);
+				ox9AmbEdge(coln, sa[n01], sa[n11], rop, nrm, true, usegrad);
+				ox9AmbAddTri(hessian, gradient, rowa, 1.0, dia, 1.0, col, -1.0, OX9_BACK(n00, n01, n10));
+				ox9AmbAddTri(hessian, gradient, rowb, -1.0, dia, -1.0, coln, 1.0, OX9_BACK(n11, n10, n01));
+				col = coln;
+			}
+		}
+		ox9AmbEigen(uv, ra, hessian);
+		if (usegrad) {
+			pg[0] = gradient[0] * uv[0].x + gradient[1] * uv[0].y + gradient[2] * uv[0].z;
+			pg[1] = gradient[0] * uv[1].x + gradient[1] * uv[1].y + gradient[2] * uv[1].z;
+			double dgsum[2] = { 0.0, 0.0 };	/* ambdirgrad() */
+			for (int k = 0; k < nn; k++) {
+				const Ox9D3 vd = dsub(dv(sa[k].p), rop);
+				const double gfact = OX9_Y(k) / ddot3(nrm, vd);
+				dgsum[0] -= ddot3(uv[1], vd) * gfact;
+				dgsum[1] += ddot3(uv[0], vd) * gfact;
+			}
+			dg[0] = dgsum[0] / nn;
+			dg[1] = dgsum[1] / nn;
+		}
+#undef OX9_BACK
+#undef OX9_Y
+		/* scale/clamp radii */
+		double d2;
+		if (usegrad) {
+			if (ra[0] * (d2 = fabs(pg[0])) > 1.0)
+				ra[0] = 1.0 / d2;
+			if (ra[1] * (d2 = fabs(pg[1])) > 1.0)
+				ra[1] = 1.0 / d2;
+			if (ra[0] > ra[1])
+				ra[0] = ra[1];
+		}
+	}
+	/* (a partial sample set gets the smallest radii and no gradients) */
+	if (ra[0] < params.minarad) {
+		ra[0] = params.minarad;
+		if (ra[1] < params.minarad)
+			ra[1] = params.minarad;
+	}
+	double d2 = 1.0 / sqrt((double)wt);
+	ra[0] *= d2;
+	if ((ra[1] *= d2) > 2.0 * ra[0])
+		ra[1] = 2.0 * ra[0];
+	if (ra[1] > params.maxarad) {
+		ra[1] = params.maxarad;
+		if (ra[0] > params.maxarad)
+			ra[0] = params.maxarad;
+	}
+	if (usegrad) {
+		out.corral = ox9AmbCorral(sa, ns, rop, uv, ra[0] * params.ambacc, ra[1] * params.ambacc);
+		d2 = pg[0] * pg[0] * ra[0] * ra[0] + pg[1] * pg[1] * ra[1] * ra[1];
+		if (d2 > 1.0) {		/* cap gradient if necessary */
+			d2 = 1.0 / sqrt(d2);
+			pg[0] *= d2;
+			pg[1] *= d2;
+		}
+	}
+	if (ra[0] <= 1e-6)
+		return;			/* zero radius: no record */
+	out.udir = make_float3((float)uv[0].x, (float)uv[0].y, (float)uv[0].z);
+	normalizeLen(out.udir);
+	out.val = val;
+	out.rad[0] = (float)ra[0];
+	out.rad[1] = (float)ra[1];
+	out.gpos[0] = (float)pg[0];
+	out.gpos[1] = (float)pg[1];
+	out.gdir[0] = (float)dg[0];
+	out.gdir[1] = (float)dg[1];
+	out.weight = wt;
+	out.lvl = q.level;
+	const float ext = params.ambacc * out.rad[1] * 1.001f + 1e-6f;	/* covers every point the record can */
+	box.minX = q.pos.x - ext; box.maxX = q.pos.x + ext;
+	box.minY = q.pos.y - ext; box.maxY = q.pos.y + ext;
+	box.minZ = q.pos.z - ext; box.maxZ = q.pos.z + ext;
 }

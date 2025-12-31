@@ -26,6 +26,7 @@
 #include "face.h"
 #include "cone.h"
 #include "source.h"
+#include "ambient.h"
 #include "random.h"
 #include "triangulate.h"
 #include "ox9.h"
@@ -715,6 +716,13 @@ void ox9SettingsParams(Ox9LaunchParams *params)
 	params->max_rays = 1u << 20;
 	params->ambounce = ambounce;
 	params->ambdiv = ambdiv;
+	if (ambacc > FTINY && ambounce > 0 && ambdiv > 0) {	/* irradiance cache */
+		params->ambacc = (float)ambacc;
+		params->minarad = (float)minarad;
+		params->maxarad = (float)maxarad;
+		params->cusize = (float)thescene.cusize;
+	} else
+		params->ambacc = 0.0f;
 					/* multambient() without an ambient calculation (dumbamb) */
 	if ((ambvwt <= 0) | (navsum == 0)) {
 		params->ambval.x = colval(ambval, RED);
@@ -737,22 +745,21 @@ void ox9SettingsParams(Ox9LaunchParams *params)
 void ox9CheckSettings(void)
 {
 	if (ambounce > 0 && ambdiv > 0) {
-		if (ambacc > FTINY)
-			error(USER, "-ab > 0 with -aa > 0 needs the irradiance cache, which the OptiX 9 "
-				"backend does not have yet (port phase 6); use -aa 0 for brute-force sampling, "
-				"or -g- to run on the CPU");
 		if (ambssamp > 0)
 			error(WARNING, "the OptiX 9 backend does not super-sample the ambient "
 				"hemisphere; results are as with -as 0");
+		if (ambacc > FTINY && ambfile != NULL && ambfile[0])
+			error(WARNING, "the OptiX 9 backend neither reads nor writes ambient files; -af ignored");
 	}
 }
 
 void ox9TracePipeline(Ox9Context *ctx, Ox9Pipeline *pipe)
 {
 	OptixModule module;
-	unsigned int hit_groups[2];
+	unsigned int hit_groups[3];
 
-	/* One ray type; hit group record 0 for triangles, 1 for custom primitives */
+	/* One ray type; hit group record 0 for triangles, 1 for custom primitives,
+	 * OX9_SBT_AMBIENT for irradiance cache records */
 	ox9PipelineInit(pipe, ctx, 0u);
 	module = ox9LoadModule(pipe, "ox9_rtrace");
 	ox9SetRaygen(pipe, module, "__raygen__rtrace");
@@ -760,8 +767,9 @@ void ox9TracePipeline(Ox9Context *ctx, Ox9Pipeline *pipe)
 	ox9SetMiss(pipe, OX9_RAY_RADIANCE, module, "__miss__radiance");
 	hit_groups[0] = ox9AddHitgroup(pipe, module, "__closesthit__triangle", NULL, NULL, NULL, NULL);
 	hit_groups[1] = ox9AddHitgroup(pipe, module, "__closesthit__custom", NULL, NULL, module, "__intersection__custom");
+	hit_groups[OX9_SBT_AMBIENT] = ox9AddHitgroup(pipe, NULL, NULL, NULL, NULL, module, "__intersection__ambient");
 	ox9PipelineLink(pipe, 1u);	/* ray trees are walked iteratively in ray generation */
-	ox9BuildSbt(pipe, 2u, hit_groups, NULL);
+	ox9BuildSbt(pipe, 3u, hit_groups, NULL);
 }
 
 void ox9SceneFree(Ox9Scene *scene)

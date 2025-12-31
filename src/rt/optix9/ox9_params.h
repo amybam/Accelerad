@@ -20,6 +20,10 @@ extern "C" {
 #define OX9_RAY_RADIANCE	0
 #define OX9_RAY_TYPE_COUNT	1
 
+/* Hit group records: 0 triangles, 1 custom primitives (both in the scene),
+ * 2 irradiance cache records (traced on their own). */
+#define OX9_SBT_AMBIENT	2
+
 /* Ray extent, as in the legacy backend (optix_shader_common.h). */
 #define OX9_RAY_START	(1e-4f)	/* scaled by max(1, |origin|) to avoid self-hits */
 #define OX9_RAY_END		(1e27f)	/* "unlimited"; reported as the distance of a miss */
@@ -167,6 +171,54 @@ enum {
 #define OX9_SPECULAR	0100
 #define OX9_RAYREFL		(OX9_SHADOW|OX9_REFLECTED|OX9_AMBIENT|OX9_SPECULAR)
 
+/* ---- Irradiance cache (-aa > 0, port phase 6) ----
+ *
+ * The host (ox9_ambient.c) fills the cache before a launch: collect
+ * launches find where lookups miss, sample launches trace the hemispheres
+ * of new records and reduce launches turn those samples into records
+ * (value, radii, gradients) as Radiance's makeambient() does. Records are
+ * custom primitives in their own acceleration structure; a lookup is a
+ * short ray whose intersection program sums the records that cover it. */
+
+/* A cached ambient value (Radiance AMBVAL). */
+typedef struct {
+	float3 pos;			/* position */
+	float3 ndir;		/* unit normal */
+	float3 udir;		/* unit direction of rad[0] */
+	float3 val;			/* value (mean radiance of the hemisphere) */
+	float rad[2];		/* anisotropic radii (rad[0] <= rad[1]) */
+	float gpos[2];		/* translational gradient */
+	float gdir[2];		/* rotational gradient */
+	float weight;		/* AVGREFL^lvl, or the heuristic override */
+	int lvl;			/* ambient level (recursion depth); -1 for a failed record */
+	unsigned int corral;	/* potential light leak directions (ambcorral()) */
+	int pad;
+} Ox9AmbRecord;
+
+/* A place where a lookup found no record: a record to make. */
+typedef struct {
+	float3 pos;			/* r->rop */
+	float3 nrm;			/* r->ron, flipped for the far side */
+	float weight;		/* r->rweight */
+	int rlvl;			/* r->rlvl */
+	int crtype;			/* r->crtype */
+	int level;			/* ambient level (r.adepth) */
+} Ox9AmbRequest;
+
+/* One hemisphere sample of a record being made (AMBSAMP). */
+typedef struct {
+	float3 v;			/* sample radiance */
+	float d;			/* reciprocal distance */
+	float3 p;			/* first intersection (clamped for misses) */
+	int ok;				/* the sample ray was spawned */
+} Ox9AmbSample;
+
+#define OX9_AMB_RAYS	0	/* trace params.rays */
+#define OX9_AMB_SAMPLE	1	/* trace hemisphere samples of params.amb_todo */
+#define OX9_AMB_REDUCE	2	/* make records from the samples */
+
+#define OX9_AMB_NS_MAX	64	/* hemisphere divisions per axis for one record */
+
 typedef struct {
 	OptixTraversableHandle top;	/* scene; 0 = empty scene (every ray misses) */
 
@@ -208,6 +260,28 @@ typedef struct {
 	const Ox9Modifier *contrib_mods;
 	const Ox9Op *contrib_code;
 	unsigned int *bad_bins;		/* count of bin numbers out of range (ignored, as on the CPU) */
+
+	/* Irradiance cache (ambacc == 0 for none) */
+	float ambacc;				/* -aa */
+	float minarad, maxarad;		/* from -ar */
+	float cusize;				/* scene cube size */
+	int amb_mode;				/* OX9_AMB_* */
+	int amb_collect;			/* find missing records: no direct light, no fallback sampling */
+	OptixTraversableHandle amb_top;	/* records; 0 = none yet */
+	const Ox9AmbRecord *amb_records;
+	unsigned int *amb_misses;	/* lookups that found no record and sampled the hemisphere instead */
+	float amb_cell;				/* collect: grid cell for one request per cell */
+	unsigned long long *amb_keys;	/* collect: hash table of occupied cells */
+	unsigned int amb_key_mask;	/* collect: table size - 1 */
+	Ox9AmbRequest *amb_requests;	/* collect: requests found */
+	unsigned int *amb_request_count;
+	unsigned int amb_request_max;
+	const Ox9AmbRequest *amb_todo;	/* sample, reduce: records to make */
+	unsigned int amb_todo_count;
+	int amb_ns;					/* sample, reduce: divisions per axis (the launch width is amb_ns^2) */
+	Ox9AmbSample *amb_samples;	/* sample, reduce: amb_ns^2 per record */
+	Ox9AmbRecord *amb_out;		/* reduce: new records */
+	OptixAabb *amb_aabbs;		/* reduce: their bounds */
 
 	Ox9ErrorRecord *error;		/* device exception record, always set */
 } Ox9LaunchParams;

@@ -163,7 +163,7 @@ if(ACCELERAD_GPU STREQUAL "OPTIX9")
   add_custom_target(accelerad_optixir ALL DEPENDS ${OX9_IR_FILES})
 
   set(ACCELERAD_LIBRARY accelerad)
-  add_library(${ACCELERAD_LIBRARY} optix9/ox9_context.c optix9/ox9_scene.c optix9/ox9_util.c
+  add_library(${ACCELERAD_LIBRARY} optix9/ox9_context.c optix9/ox9_scene.c optix9/ox9_ambient.c optix9/ox9_util.c
     optix9/ox9.h optix9/ox9_params.h optix9/ox9_scene.h)
   target_include_directories(${ACCELERAD_LIBRARY} PUBLIC "${OptiX9_INCLUDE}" "${OX9_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
   target_link_libraries(${ACCELERAD_LIBRARY} PUBLIC CUDA::cudart_static)
