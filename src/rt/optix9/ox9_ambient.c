@@ -42,6 +42,7 @@ extern int optix_verbosity;		/* -gv, defined in renderopts.c */
 #define KEY_BITS		23			/* request hash table: 8M cells */
 #define REQUEST_MAX		(1u << 20)	/* records one round can ask for */
 #define SAMPLES_MAX		(1u << 23)	/* hemisphere samples per launch */
+#define ROWS_MAX		(1u << 18)	/* sample-grid rows per launch (272 bytes each) */
 #define MAX_ROUNDS		12			/* rounds per level and source */
 #define ROUNDS_AT_MIN	3			/* rounds at the smallest grid cell */
 
@@ -62,12 +63,23 @@ static struct {
 	CUdeviceptr gas, ias;
 	Ox9Buffer instance;
 	OptixTraversableHandle top;
-	Ox9Buffer keys, requests, request_count, samples, misses;
+	Ox9Buffer keys, requests, request_count, samples, rows, misses;
 	Ox9Buffer todo[64];		/* requests being satisfied, per level */
+	Ox9Buffer done[64];		/* per level: bits of the source's samples (or rays) whose lookups all found records */
 	unsigned int seed;
 	int warned_ns, warned_full;
 	clock_t time;
+	double t_collect, t_sample, t_reduce, t_build;	/* -gv 1 breakdown, seconds */
+	unsigned int rounds;
 } amb;
+
+/* Launch and add the time to *total. */
+static void timedLaunch(Ox9Pipeline *pipe, Ox9LaunchParams *p, unsigned int w, unsigned int h, double *total)
+{
+	const double t = ox9Seconds();
+	ox9Launch(pipe, p, w, h, 1u);
+	*total += ox9Seconds() - t;
+}
 
 static int cacheEnabled(void)
 {
@@ -191,10 +203,14 @@ static void sampleLaunches(Ox9Pipeline *pipe, const Ox9LaunchParams *base, CUdev
 	unsigned int chunk = SAMPLES_MAX / ns2, off;
 	Ox9LaunchParams p = *base;
 
+	if (chunk > ROWS_MAX / (unsigned int)ns)
+		chunk = ROWS_MAX / (unsigned int)ns;
 	if (!chunk)
 		chunk = 1u;
-	if (!collect)
+	if (!collect) {
 		growBuffer(&amb.samples, sizeof(Ox9AmbSample), (size_t)ns2 * (count < chunk ? count : chunk));
+		growBuffer(&amb.rows, sizeof(Ox9AmbRow), (size_t)ns * (count < chunk ? count : chunk));
+	}
 	for (off = 0u; off < count; off += chunk) {
 		const unsigned int n = count - off < chunk ? count - off : chunk;
 		p.amb_mode = OX9_AMB_SAMPLE;
@@ -203,23 +219,28 @@ static void sampleLaunches(Ox9Pipeline *pipe, const Ox9LaunchParams *base, CUdev
 		p.amb_todo_count = n;
 		p.amb_ns = ns;
 		p.amb_samples = (Ox9AmbSample *)amb.samples.ptr;
+		p.amb_done_base = off * ns2;
 		p.seed = seed ^ (off / chunk + 1u) * 0x27d4eb2fu;	/* the same for collect and make */
-		ox9Launch(pipe, &p, ns2, n, 1u);
+		timedLaunch(pipe, &p, ns2, n, collect ? &amb.t_collect : &amb.t_sample);
 		if (!collect) {
+			p.amb_rows = (Ox9AmbRow *)amb.rows.ptr;
+			p.amb_mode = OX9_AMB_ROWS;
+			timedLaunch(pipe, &p, (unsigned int)ns, n, &amb.t_reduce);
 			p.amb_mode = OX9_AMB_REDUCE;
 			p.amb_out = (Ox9AmbRecord *)amb.records.ptr + out_offset + off;
 			p.amb_aabbs = (OptixAabb *)amb.aabbs.ptr + out_offset + off;
-			ox9Launch(pipe, &p, n, 1u, 1u);
+			timedLaunch(pipe, &p, n, 1u, &amb.t_reduce);
 		}
 	}
 }
 
 /* Find where lookups miss records, one request per cell; returns how many. */
-static unsigned int collect(Ox9Pipeline *pipe, const AmbSource *src, float cell)
+static unsigned int collect(Ox9Pipeline *pipe, const AmbSource *src, float cell, CUdeviceptr done)
 {
 	Ox9LaunchParams p = amb.base;
 	unsigned int count = 0u;
 
+	p.amb_done = (unsigned int *)done;
 	ox9BufferClear(&amb.keys);
 	ox9BufferClear(&amb.request_count);
 	p.amb_cell = cell;
@@ -231,10 +252,11 @@ static unsigned int collect(Ox9Pipeline *pipe, const AmbSource *src, float cell)
 	if (!src->todo) {
 		p.amb_mode = OX9_AMB_RAYS;
 		p.amb_collect = 1;
-		ox9Launch(pipe, &p, src->width, src->height, 1u);
+		timedLaunch(pipe, &p, src->width, src->height, &amb.t_collect);
 	} else
 		sampleLaunches(pipe, &p, src->todo, src->count, src->level, src->seed, 1, 0u);
 	ox9BufferDownload(&amb.request_count, &count);
+	amb.rounds++;
 	if (count > REQUEST_MAX) {
 		if (!amb.warned_full && optix_verbosity > 0) {
 			sprintf(errmsg, "irradiance cache: %u records asked for in one round; making %u\n", count, REQUEST_MAX);
@@ -249,6 +271,8 @@ static unsigned int collect(Ox9Pipeline *pipe, const AmbSource *src, float cell)
 /* Make records for count requests at todo, all at one level. */
 static void makeRecords(Ox9Pipeline *pipe, CUdeviceptr todo, unsigned int count, int level, unsigned int seed)
 {
+	double t;
+
 	growBuffer(&amb.records, sizeof(Ox9AmbRecord), amb.count + count);
 	growBuffer(&amb.aabbs, sizeof(OptixAabb), amb.count + count);
 	amb.base.amb_records = (const Ox9AmbRecord *)amb.records.ptr;	/* may have moved */
@@ -256,7 +280,9 @@ static void makeRecords(Ox9Pipeline *pipe, CUdeviceptr todo, unsigned int count,
 	amb.count += count;
 	if (level < 64)
 		amb.made[level] += count;
+	t = ox9Seconds();
 	buildRecords();
+	amb.t_build += ox9Seconds() - t;
 }
 
 /* Make records until lookups at this level from src find them. */
@@ -265,13 +291,26 @@ static void satisfy(Ox9Pipeline *pipe, int level, const AmbSource *src)
 	const double wt = pow(AVGREFL, level);
 	double cell = ambacc * maxarad, hmin = ambacc * minarad / sqrt(wt);
 	int round, at_min = 0;
+	CUdeviceptr done = 0;
+	double bits;
 
 	if (level >= 64)
 		return;
 	if (hmin > cell)
 		hmin = cell;
+	/* Samples (or rays) whose lookups all found records skip later rounds. */
+	if (src->todo) {
+		const int ns = levelDivisions(src->level);
+		bits = (double)src->count * ns * ns;
+	} else
+		bits = (double)src->width * src->height;
+	if (bits <= 2147483648.0) {		/* at most 256 MB of flags */
+		growBuffer(&amb.done[level], sizeof(unsigned int), (size_t)(bits / 32.0) + 1u);
+		ox9BufferClear(&amb.done[level]);
+		done = amb.done[level].ptr;
+	}
 	for (round = 0; round < MAX_ROUNDS; round++) {
-		const unsigned int n = collect(pipe, src, (float)cell);
+		const unsigned int n = collect(pipe, src, (float)cell, done);
 		unsigned int seed;
 		if (!n)
 			break;
@@ -348,6 +387,9 @@ void ox9AmbientReport(void)
 	sprintf(errmsg + strlen(errmsg), " by level) in %.3f s; %u lookups sampled without a record\n",
 		(double)amb.time / CLOCKS_PER_SEC, misses);
 	eputs(errmsg);
+	sprintf(errmsg, "irradiance cache: %u rounds; collect %.3f s, sample %.3f s, reduce %.3f s, build %.3f s\n",
+		amb.rounds, amb.t_collect, amb.t_sample, amb.t_reduce, amb.t_build);
+	eputs(errmsg);
 }
 
 void ox9AmbientFree(void)
@@ -361,9 +403,12 @@ void ox9AmbientFree(void)
 	ox9BufferFree(&amb.requests);
 	ox9BufferFree(&amb.request_count);
 	ox9BufferFree(&amb.samples);
+	ox9BufferFree(&amb.rows);
 	ox9BufferFree(&amb.misses);
-	for (i = 0; i < 64; i++)
+	for (i = 0; i < 64; i++) {
 		ox9BufferFree(&amb.todo[i]);
+		ox9BufferFree(&amb.done[i]);
+	}
 	ox9BufferFree(&amb.instance);
 	if (amb.gas)
 		CUDA_CHECK(cudaFree((void *)amb.gas));

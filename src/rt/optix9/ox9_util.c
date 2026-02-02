@@ -22,6 +22,14 @@ void printRayTracingTime(const clock_t clock)
 	}
 }
 
+/* Wall-clock time in seconds, for -gv timing reports. */
+double ox9Seconds(void)
+{
+	struct timespec ts;
+	timespec_get(&ts, TIME_UTC);
+	return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+}
+
 float3 make_float3_host(const double *v)
 {
 	float3 f;

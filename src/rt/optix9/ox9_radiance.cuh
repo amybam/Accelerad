@@ -182,6 +182,7 @@ struct Ox9Tracer {
 	unsigned int index;	/* launch index (row of the rcontrib output) */
 	Ox9Rng rng;
 	bool overflow;
+	bool missed;		/* collect: a lookup found no record */
 };
 
 /* ---- Tracing ---- */
@@ -1070,6 +1071,7 @@ static __device__ void ox9AmbientCached(Ox9Tracer &T, const Ox9Ray &e)
 		return;
 	}
 	if (params.amb_collect) {
+		T.missed = true;
 		ox9AmbRequest(e, e.org, e.dir);
 		return;
 	}
@@ -1145,9 +1147,9 @@ static __device__ void ox9Square2Disk(float &x, float &y, float seedx, float see
 	y = r * sinf(phi);
 }
 
-/* ambsample() for the next division of hemisphere h (popped from the stack).
+/* ambsample() for the next division of hemisphere h, a copy of stack[at].
  * Radiance's sample-collision test and super-sampling (-as) are not done. */
-static __device__ void ox9AmbientSample(Ox9Tracer &T, const Ox9Ray &h)
+static __device__ void ox9AmbientSample(Ox9Tracer &T, const Ox9Ray &h, int at)
 {
 	const int i = h.idx / h.ns, j = h.idx - i * h.ns;
 	Ox9Surf s;
@@ -1160,13 +1162,18 @@ static __device__ void ox9AmbientSample(Ox9Tracer &T, const Ox9Ray &h)
 	const float3 one = f3(1.0f);
 	Ox9Ray c;
 	const bool ok = ox9Spawn(T, h, s, OX9_AMBIENT, &one, c);
-	Ox9Ray next = h;
-	next.idx++;
-	next.nok += ok;
-	if (next.idx < h.ns * h.ns)
-		ox9Push(T, next);	/* below the sample, so it waits for the sample's tree */
-	else if (!next.nok)		/* utter failure: dumbamb */
-		T.value += h.coef * (float)(h.ns * h.ns) * params.ambval;
+	/* The hemisphere stays at stack[at], below the sample, so it waits for
+	 * the sample's tree; only its counters change (a pop and push would copy
+	 * the whole entry through local memory for every sample). */
+	if (h.idx + 1 < h.ns * h.ns) {
+		T.stack[at].idx = h.idx + 1;
+		T.stack[at].nok = h.nok + ok;
+		T.sp = at + 1;
+	} else {
+		T.sp = at;		/* done */
+		if (!(h.nok + ok))	/* utter failure: dumbamb */
+			T.value += h.coef * (float)(h.ns * h.ns) * params.ambval;
+	}
 	if (!ok)
 		return;
 	float x, y;
@@ -1845,6 +1852,13 @@ static __device__ void ox9RunLoop(Ox9Tracer &T, int base)
 			T.overflow = true;
 			return;
 		}
+		if constexpr (!SHADOW) {
+			if (T.stack[T.sp - 1].kind == OX9_HEMI) {	/* next sample; the entry stays */
+				const Ox9Ray h = T.stack[T.sp - 1];
+				ox9AmbientSample(T, h, T.sp - 1);
+				continue;
+			}
+		}
 		const Ox9Ray next = T.stack[--T.sp];
 		if (next.kind == OX9_MARK) {	/* a tracked ray's tree is done (-V) */
 			T.traced--;
@@ -1854,10 +1868,6 @@ static __device__ void ox9RunLoop(Ox9Tracer &T, int base)
 			continue;
 		}
 		if constexpr (!SHADOW) {
-			if (next.kind == OX9_HEMI) {
-				ox9AmbientSample(T, next);
-				continue;
-			}
 			if (next.kind == OX9_LOOKUP) {
 				T.traced--;		/* not a ray of Radiance's */
 				ox9AmbientCached(T, next);
@@ -1882,6 +1892,7 @@ static __device__ void ox9TraceRoot(Ox9Tracer &T, const Ox9Ray &root)
 	T.length = 0.0f;
 	T.traced = 0u;
 	T.overflow = false;
+	T.missed = false;
 	ox9Push(T, root);
 	ox9RunLoop<false>(T, 0);
 	if (T.overflow)
@@ -2110,7 +2121,75 @@ static __device__ unsigned int ox9AmbCorral(const Ox9AmbSample *sa, int ns, Ox9D
 	return flgs;
 }
 
-/* makeambient() and doambient() after sampling: one record from its samples. */
+/* Row i of record rec's sample grid: the row's sample sums and, for
+ * i < ns - 1, the Hessian and gradient of the triangles between rows i and
+ * i + 1 (ambHessian()). Each pair of triangles in cell (i, j) is
+ * A = (i,j) (i,j+1) (i+1,j), B = (i+1,j+1) (i+1,j) (i,j+1), with edges
+ * oriented as in ambHessian(); a triangle's weight is the value of its
+ * nearest vertex (back_ambval()). */
+static __device__ void ox9AmbRowSums(unsigned int i, unsigned int rec)
+{
+	const Ox9AmbRequest &q = params.amb_todo[rec];
+	float wt;
+	const int ns = ox9AmbDivisions(q.weight, q.level, wt);
+	Ox9AmbRow &row = params.amb_rows[(size_t)rec * params.amb_ns + i];
+	const Ox9AmbSample *sa = params.amb_samples + (size_t)rec * params.amb_ns * params.amb_ns;
+	double hb[3][3] = {}, h1[3][3] = {}, gb[3] = {}, g1[3] = {}, db[3] = {}, d1[3] = {}, acol[3] = {};
+	int nok = 0;
+	if ((int)i < ns) {
+		const Ox9D3 rop = dv(q.pos), nrm = dv(q.nrm);
+		for (int j = 0; j < ns; j++) {
+			const Ox9AmbSample &a = sa[i * ns + j];
+			if (!a.ok)
+				continue;
+			nok++;
+			acol[0] += a.v.x;
+			acol[1] += a.v.y;
+			acol[2] += a.v.z;
+			const Ox9D3 vd = dsub(dv(a.p), rop);
+			const double nd = ddot3(nrm, vd);
+			if (nd != 0.0) {	/* ambdirgrad() */
+				const double b = (double)bright(a.v) / nd, u = 1.0 / nd;
+				db[0] += vd.x * b; db[1] += vd.y * b; db[2] += vd.z * b;
+				d1[0] += vd.x * u; d1[1] += vd.y * u; d1[2] += vd.z * u;
+			}
+		}
+		if ((int)i < ns - 1) {
+#define OX9_NEAR(a, b, c)	(sa[a].d <= sa[b].d ? (sa[a].d <= sa[c].d ? (a) : (c)) : (sa[b].d <= sa[c].d ? (b) : (c)))
+			Ox9Edge col, rowa, dia, rowb, coln;
+			ox9AmbEdge(col, sa[i * ns], sa[(i + 1) * ns], rop, nrm, true, true);
+			for (int j = 0; j < ns - 1; j++) {
+				const int n00 = i * ns + j, n01 = n00 + 1, n10 = n00 + ns, n11 = n10 + 1;
+				ox9AmbEdge(rowa, sa[n00], sa[n01], rop, nrm, true, true);
+				ox9AmbEdge(dia, sa[n01], sa[n10], rop, nrm, true, true);
+				ox9AmbEdge(rowb, sa[n10], sa[n11], rop, nrm, true, true);
+				ox9AmbEdge(coln, sa[n01], sa[n11], rop, nrm, true, true);
+				const double ba = bright(sa[OX9_NEAR(n00, n01, n10)].v), bb = bright(sa[OX9_NEAR(n11, n10, n01)].v);
+				ox9AmbAddTri(hb, gb, rowa, 1.0, dia, 1.0, col, -1.0, ba);
+				ox9AmbAddTri(h1, g1, rowa, 1.0, dia, 1.0, col, -1.0, 1.0);
+				ox9AmbAddTri(hb, gb, rowb, -1.0, dia, -1.0, coln, 1.0, bb);
+				ox9AmbAddTri(h1, g1, rowb, -1.0, dia, -1.0, coln, 1.0, 1.0);
+				col = coln;
+			}
+#undef OX9_NEAR
+		}
+	}
+	for (int k = 0; k < 9; k++) {
+		row.hb[k] = hb[k / 3][k % 3];
+		row.h1[k] = h1[k / 3][k % 3];
+	}
+	for (int k = 0; k < 3; k++) {
+		row.gb[k] = gb[k];
+		row.g1[k] = g1[k];
+		row.db[k] = db[k];
+		row.d1[k] = d1[k];
+		row.acol[k] = acol[k];
+	}
+	row.nok = nok;
+}
+
+/* makeambient() and doambient() after sampling: one record from its row
+ * sums (ox9AmbRowSums()) and samples. */
 static __device__ void ox9AmbReduce(unsigned int rec)
 {
 	const Ox9AmbRequest &q = params.amb_todo[rec];
@@ -2120,6 +2199,7 @@ static __device__ void ox9AmbReduce(unsigned int rec)
 	const int ns = ox9AmbDivisions(q.weight, q.level, wt);
 	const int nn = ns * ns;
 	const Ox9AmbSample *sa = params.amb_samples + (size_t)rec * params.amb_ns * params.amb_ns;
+	const Ox9AmbRow *rows = params.amb_rows + (size_t)rec * params.amb_ns;
 	out.pos = q.pos;
 	out.ndir = q.nrm;
 	out.lvl = -1;
@@ -2130,18 +2210,17 @@ static __device__ void ox9AmbReduce(unsigned int rec)
 
 	double acol[3] = { 0.0, 0.0, 0.0 }, bsum = 0.0;
 	int nok = 0;
-	for (int k = 0; k < nn; k++)
-		if (sa[k].ok) {
-			nok++;
-			acol[0] += sa[k].v.x;
-			acol[1] += sa[k].v.y;
-			acol[2] += sa[k].v.z;
-		}
+	for (int i = 0; i < ns; i++) {
+		nok += rows[i].nok;
+		acol[0] += rows[i].acol[0];
+		acol[1] += rows[i].acol[1];
+		acol[2] += rows[i].acol[2];
+	}
 	if (!nok)
 		return;			/* utter failure */
 	const float3 val = make_float3((float)(acol[0] / nn), (float)(acol[1] / nn), (float)(acol[2] / nn));
 	bsum = bright(val);
-	const Ox9D3 rop = dv(q.pos), nrm = dv(q.nrm);
+	const Ox9D3 rop = dv(q.pos);
 	Ox9D3 uv[2];
 	const float3 ux = ox9AmbAxis(rec, q.nrm);
 	uv[0] = dv(ux);
@@ -2149,7 +2228,7 @@ static __device__ void ox9AmbReduce(unsigned int rec)
 	double ra[2] = { 0.0, 0.0 }, pg[2] = { 0.0, 0.0 }, dg[2] = { 0.0, 0.0 };
 	bool usegrad = false;
 	if (nok == nn) {
-		/* relative brightness from here on (doambient()) */
+		/* relative brightness from here on (doambient()): Y = bright * d + K */
 		double d, K;
 		if (bsum * OX9_AVGREFL > 1e-6) {
 			d = 0.99 / bsum;
@@ -2159,43 +2238,24 @@ static __device__ void ox9AmbReduce(unsigned int rec)
 			d = 0.0;
 			K = 1.0;
 		}
-#define OX9_Y(n)	((double)bright(sa[n].v) * d + K)
-#define OX9_BACK(a, b, c)	(sa[a].d <= sa[b].d ? (sa[a].d <= sa[c].d ? OX9_Y(a) : OX9_Y(c)) : (sa[b].d <= sa[c].d ? OX9_Y(b) : OX9_Y(c)))
 		double hessian[3][3] = { { 0.0, 0.0, 0.0 }, { 0.0, 0.0, 0.0 }, { 0.0, 0.0, 0.0 } };
-		double gradient[3] = { 0.0, 0.0, 0.0 };
-		/* Each pair of triangles in cell (i, j) of the sample grid:
-		 * A = (i,j) (i,j+1) (i+1,j), B = (i+1,j+1) (i+1,j) (i,j+1), with
-		 * edges oriented as in ambHessian(). */
-		for (int i = 0; i < ns - 1; i++) {
-			Ox9Edge col, rowa, dia, rowb, coln;
-			ox9AmbEdge(col, sa[i * ns], sa[(i + 1) * ns], rop, nrm, true, usegrad);
-			for (int j = 0; j < ns - 1; j++) {
-				const int n00 = i * ns + j, n01 = n00 + 1, n10 = n00 + ns, n11 = n10 + 1;
-				ox9AmbEdge(rowa, sa[n00], sa[n01], rop, nrm, true, usegrad);
-				ox9AmbEdge(dia, sa[n01], sa[n10], rop, nrm, true, usegrad);
-				ox9AmbEdge(rowb, sa[n10], sa[n11], rop, nrm, true, usegrad);
-				ox9AmbEdge(coln, sa[n01], sa[n11], rop, nrm, true, usegrad);
-				ox9AmbAddTri(hessian, gradient, rowa, 1.0, dia, 1.0, col, -1.0, OX9_BACK(n00, n01, n10));
-				ox9AmbAddTri(hessian, gradient, rowb, -1.0, dia, -1.0, coln, 1.0, OX9_BACK(n11, n10, n01));
-				col = coln;
+		double gradient[3] = { 0.0, 0.0, 0.0 }, dsum[3] = { 0.0, 0.0, 0.0 };
+		for (int i = 0; i < ns; i++) {
+			const Ox9AmbRow &r = rows[i];
+			for (int k = 0; k < 9; k++)
+				hessian[k / 3][k % 3] += d * r.hb[k] + K * r.h1[k];
+			for (int k = 0; k < 3; k++) {
+				gradient[k] += d * r.gb[k] + K * r.g1[k];
+				dsum[k] += d * r.db[k] + K * r.d1[k];
 			}
 		}
 		ox9AmbEigen(uv, ra, hessian);
 		if (usegrad) {
 			pg[0] = gradient[0] * uv[0].x + gradient[1] * uv[0].y + gradient[2] * uv[0].z;
 			pg[1] = gradient[0] * uv[1].x + gradient[1] * uv[1].y + gradient[2] * uv[1].z;
-			double dgsum[2] = { 0.0, 0.0 };	/* ambdirgrad() */
-			for (int k = 0; k < nn; k++) {
-				const Ox9D3 vd = dsub(dv(sa[k].p), rop);
-				const double gfact = OX9_Y(k) / ddot3(nrm, vd);
-				dgsum[0] -= ddot3(uv[1], vd) * gfact;
-				dgsum[1] += ddot3(uv[0], vd) * gfact;
-			}
-			dg[0] = dgsum[0] / nn;
-			dg[1] = dgsum[1] / nn;
+			dg[0] = -ddot3(uv[1], { dsum[0], dsum[1], dsum[2] }) / nn;	/* ambdirgrad() */
+			dg[1] = ddot3(uv[0], { dsum[0], dsum[1], dsum[2] }) / nn;
 		}
-#undef OX9_BACK
-#undef OX9_Y
 		/* scale/clamp radii */
 		double d2;
 		if (usegrad) {

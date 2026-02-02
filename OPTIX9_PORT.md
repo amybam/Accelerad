@@ -1,8 +1,11 @@
 # Accelerad on OptiX 9 (work in progress)
 
-Accelerad 0.7/0.8 is built on OptiX 6, a legacy API that NVIDIA no longer
-develops. This branch ports Accelerad's GPU code to the OptiX 7+ API
-(developed against OptiX SDK 9.0), which current drivers support.
+NVIDIA removed OptiX 6 support from its drivers starting with the R590 branch
+(December 2025): the driver's `nvoptix.dll` keeps the legacy `rtGetSymbolTable`
+entry point only as a stub that returns an error. Accelerad 0.7/0.8, built on
+OptiX 6, therefore fails on current drivers with "Error reading OptiX library".
+This branch ports Accelerad's GPU code to the OptiX 7+ API (developed against
+OptiX SDK 9.0 and CUDA 13.2), which current drivers support.
 
 ## Status
 
@@ -14,7 +17,7 @@ develops. This branch ports Accelerad's GPU code to the OptiX 7+ API
 | P4 | rcontrib | **done** |
 | P5 | rpict | **done** |
 | P6 | Irradiance cache (`-aa` > 0) | **done** |
-| P7 | Performance, packaging | next |
+| P7 | Performance, packaging | **done** |
 
 `rtrace -g+` computes direct lighting (`-ab 0`) on the GPU and matches `-g-`
 to about 1e-6 relative. With
@@ -128,9 +131,9 @@ Radiance, so those values agree only statistically.
 
 ## Building (Windows)
 
-Requirements: Visual Studio 2022 (MSVC 14.4x), CUDA Toolkit 12.x or newer (nvcc and
+Requirements: Visual Studio 2022 (MSVC 14.4x), CUDA Toolkit 12.x/13.x (nvcc and
 cudart are enough), OptiX SDK 9.0 headers, and an NVIDIA driver with OptiX 9
-support (R570+; tested with an RTX 5070).
+support (R570+; tested on 610.88 with an RTX 5070).
 
 ```powershell
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DBUILD_HEADLESS=ON
@@ -142,13 +145,112 @@ CMake options:
 
 | Option | Default | Meaning |
 |---|---|---|
-| `ACCELERAD_GPU` | `OPTIX9` | `OPTIX9`, `OPTIX6` (original code) or `NONE` (CPU only). `-DOptiX_USE=OFF` still means `NONE`. |
+| `ACCELERAD_GPU` | `OPTIX9` | `OPTIX9`, `OPTIX6` (original code; needs driver R580 or older) or `NONE` (CPU only). `-DOptiX_USE=OFF` still means `NONE`. |
 | `OptiX9_INSTALL_DIR` | `C:/ProgramData/NVIDIA Corporation/OptiX SDK 9.0.0` | OptiX SDK location (headers only) |
 | `ACCELERAD_CUDA_ARCH` | `sm_75` | lowest GPU architecture; the driver JIT-compiles OptiX-IR for the actual GPU |
 
 Device programs are compiled to `build/lib/*.optixir`; keep that folder on
 `RAYPATH` (it also holds Radiance's `.cal` files). `-gv 1` prints OptiX
-device, compiler and cache messages.
+device, compiler and cache messages, and at the end a timing line:
+
+```
+rtrace: GPU time: 2.34 s = context 0.31 s + GPU programs 0.03 s + 334 launch(es) 1.69 s + scene, transfers and host 0.31 s
+```
+
+With the irradiance cache it also reports the records made per level, the
+rounds, and the time spent in each kind of cache launch.
+
+The first run after a new build or a driver update compiles the device
+programs for the GPU, which takes about 30 s ("GPU programs" in the timing
+line); OptiX keeps the result in its disk cache
+(`%LOCALAPPDATA%\NVIDIA\OptixCache`), so later runs take 0.03 s. Benchmarks
+should report this cold run separately.
+
+## Packaging
+
+`cmake --install` with the `accelerad` component writes an install in the
+layout of Accelerad 0.7, which tools such as pyaccelerad look for:
+
+```powershell
+cmake --build build --config Release --target rtrace rpict rcontrib accelerad_rfluxmtx
+cmake --install build --config Release --component accelerad --prefix C:\Accelerad-ox9
+```
+
+| Path | What |
+|---|---|
+| `bin/accelerad_rtrace.exe`, `accelerad_rpict.exe`, `accelerad_rcontrib.exe` | the GPU tools (`-g-` runs Radiance's CPU code) |
+| `bin/accelerad_rfluxmtx.exe` | rfluxmtx that runs `accelerad_rcontrib` when that is on the `PATH`, else `rcontrib` |
+| `bin/accelerad_genBSDF.pl` | genBSDF that runs `accelerad_rfluxmtx` (needs Perl with File::Which) |
+| `lib/` | `ox9_rtrace.optixir` and Radiance's `.cal`, `.fmt` and data files |
+| `License.txt`, `OPTIX9_PORT.md` | |
+
+Every other Radiance program (oconv, gendaylit, ...) comes from a Radiance
+install; put the package's `lib` first on `RAYPATH`, then Radiance's. The
+executables link the CUDA runtime statically and load OptiX from the
+graphics driver, so the target machine needs only an NVIDIA driver with
+OptiX 9 support (R570 or newer) and the Visual C++ 2015-2022 runtime; no CUDA
+toolkit or OptiX SDK. For pyaccelerad, set `ACCELERAD_DIR` to the install
+folder (`python -m pyaccelerad doctor` checks it). A plain
+`cmake --install` (all components) also installs the stock Radiance tools
+under their usual names.
+
+The version string (`-version`) names the user and computer that ran CMake,
+as Radiance's does; set `ACCELERAD_BUILD_USER` and `ACCELERAD_BUILD_HOST`
+before configuring to replace them in a build meant for others.
+
+## Performance
+
+Measured on an RTX 5070 (driver 610.88) with a room lit by sun, a Perez sky and five electric sources, warm OptiX cache,
+total time from `-gv 1` before and after P7:
+
+| Case | Before P7 | P7 |
+|---|---|---|
+| rtrace, 100,000 `-I` sensors, `-ab 2 -aa 0 -ad 1024` | 1.5 s | 1.6 s |
+| rtrace, 100,000 `-I` sensors, `-ab 3 -aa .1 -ad 1024` (16,000 records) | 3.8 s | 2.5 s |
+| rpict 1920 x 1280, `-ab 0` | 0.7 s | 0.9 s |
+| rpict 1920 x 1280, `-ab 2 -aa 0 -ad 256` | 4.1 s | 4.3 s |
+| rpict 1920 x 1280, `-ab 3 -aa .1 -ad 1024` (31,000 records) | 2.7 s | 2.0 s |
+| rcontrib, 20,000 `-I` sensors, Reinhart MF:1 sky, `-ab 2 -ad 1024`, `-faf` | | 2.4 s |
+
+Runs vary by about 0.2 s. The last-but-one case takes 102 s with
+`rpict -g- -ps 1` on one CPU core.
+
+About 0.3 s of every run is creating the CUDA context. For rcontrib most of
+the rest is Radiance's own output code on the host: ASCII output (`-faa`)
+takes 3 s for 20,000 rows of 146 bins, float output (`-faf`) 1.2 s, so use
+binary output for large matrices.
+
+What P7 changed and tried:
+
+- The irradiance cache's reduce step (Hessian, gradients) ran one thread per
+  record, in double precision as in Radiance; it now sums each row of the
+  sample grid in its own thread first (`OX9_AMB_ROWS`), which cut it from
+  0.94 s to 0.12 s on the 100,000-sensor case.
+- Collect rounds of the cache skip samples and rays whose lookups all found
+  records in an earlier round (records are only added, and a lookup ends its
+  branch in a collect launch, so they would find them again): collect time
+  fell from 1.4-1.7 s to 0.34 s (rtrace) and from 0.58 s to 0.18 s (rpict).
+- An ambient hemisphere's stack entry is updated in place for each sample
+  instead of being popped and pushed again (a few percent).
+- Shader Execution Reordering (`optixTraverse`, `optixReorder`,
+  `optixInvoke`, sorting by hit program or by material) made launches 5 to 6
+  times slower: each thread carries its ray stack, so reordering moves far
+  more state than it saves. Reading hits from the hit object without a
+  closest-hit call was 35% slower. Register limits (64 to 255) and OptiX
+  optimization levels gave nothing.
+- Nsight Compute shows why: the tracing kernel is memory bound (DRAM at 83%
+  of peak, SM issue at 4%), mostly reading and writing the per-thread ray
+  stack (`Ox9Tracer`, 64 entries of 100 bytes) in local memory, and the
+  direct-lighting source partitions. A faster design would keep less state
+  per thread, for example a wavefront tracer with ray queues per bounce;
+  that would be a rewrite of the device code, not a tuning step.
+
+Multiple GPUs: not supported. OptiX 7+ has no multi-device context as OptiX 6
+had; each GPU needs its own context, scene and launches, and the irradiance
+cache would have to be shared or merged. Rays of rtrace and rcontrib are
+independent, so splitting them across devices is the natural first step if
+a multi-GPU machine needs it. The tools use CUDA device 0; set
+`CUDA_VISIBLE_DEVICES` to pick another.
 
 ## Layout
 

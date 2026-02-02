@@ -79,6 +79,7 @@ void ox9CreateContext(Ox9Context *ctx)
 	int count = 0;
 
 	memset(ctx, 0, sizeof(*ctx));
+	ctx->t_start = ox9Seconds();
 
 	if (cudaGetDeviceCount(&count) != cudaSuccess || count < 1)
 		error(USER, "no CUDA-capable GPU found (use -g- to run on the CPU)");
@@ -111,6 +112,7 @@ void ox9CreateContext(Ox9Context *ctx)
 		&ctx->max_trace_depth, sizeof(ctx->max_trace_depth)));
 
 	CUDA_CHECK(cudaMalloc((void **)&ctx->error, sizeof(Ox9ErrorRecord)));
+	ctx->t_create = ox9Seconds() - ctx->t_start;
 
 	if (optix_verbosity > 0)
 		ox9PrintDeviceInfo(ctx);
@@ -118,6 +120,15 @@ void ox9CreateContext(Ox9Context *ctx)
 
 void ox9DestroyContext(Ox9Context *ctx)
 {
+	if (optix_verbosity > 0 && ctx->t_start > 0.0) {
+		const double total = ox9Seconds() - ctx->t_start;
+		snprintf(ox9_msg, sizeof(ox9_msg),
+			"GPU time: %.3f s = context %.3f s + GPU programs %.3f s + %u launch(es) %.3f s + scene, transfers and host %.3f s\n",
+			total, ctx->t_create, ctx->t_modules, ctx->launches, ctx->t_launches,
+			total - ctx->t_create - ctx->t_modules - ctx->t_launches);
+		if (erract[WARNING].pf)
+			(*erract[WARNING].pf)(ox9_msg);
+	}
 	if (ctx->error)
 		cudaFree(ctx->error);
 	if (ctx->optix)
@@ -237,6 +248,7 @@ OptixModule ox9LoadModule(Ox9Pipeline *p, const char *name)
 	char *fp, *data;
 	size_t length = 0, ox9_log_size = sizeof(ox9_log);
 	OptixModule module;
+	double t;
 
 	if (p->module_count >= OX9_MAX_MODULES)
 		error(INTERNAL, "too many OptiX modules");
@@ -260,8 +272,10 @@ OptixModule ox9LoadModule(Ox9Pipeline *p, const char *name)
 	}
 
 	ox9_log[0] = '\0';
+	t = ox9Seconds();
 	OX9_CHECK(optixModuleCreate(p->ctx->optix, &p->module_options, &p->compile_options,
 		data, length, OX9_LOG_ARGS, &module));
+	p->ctx->t_modules += ox9Seconds() - t;
 	flushLog(path);
 	free(data);
 	p->modules[p->module_count++] = module;
@@ -273,10 +287,12 @@ static OptixProgramGroup createGroup(Ox9Pipeline *p, const OptixProgramGroupDesc
 	OptixProgramGroupOptions options;
 	OptixProgramGroup group;
 	size_t ox9_log_size = sizeof(ox9_log);
+	const double t = ox9Seconds();
 
 	memset(&options, 0, sizeof(options));
 	ox9_log[0] = '\0';
 	OX9_CHECK(optixProgramGroupCreate(p->ctx->optix, desc, 1, &options, OX9_LOG_ARGS, &group));
+	p->ctx->t_modules += ox9Seconds() - t;
 	flushLog("program group");
 	return group;
 }
@@ -351,6 +367,7 @@ void ox9PipelineLink(Ox9Pipeline *p, unsigned int max_trace_depth)
 	OptixStackSizes sizes;
 	unsigned int n, i, dc_traversal, dc_state, continuation;
 	size_t ox9_log_size = sizeof(ox9_log);
+	double t;
 
 	if (!p->raygen)
 		error(INTERNAL, "pipeline has no ray generation program");
@@ -368,8 +385,10 @@ void ox9PipelineLink(Ox9Pipeline *p, unsigned int max_trace_depth)
 	memset(&link, 0, sizeof(link));
 	link.maxTraceDepth = max_trace_depth;
 	ox9_log[0] = '\0';
+	t = ox9Seconds();
 	OX9_CHECK(optixPipelineCreate(p->ctx->optix, &p->compile_options, &link,
 		groups, n, OX9_LOG_ARGS, &p->pipeline));
+	p->ctx->t_modules += ox9Seconds() - t;
 	flushLog("pipeline");
 
 	/* Stack sizes for recursive closest-hit tracing, no callables yet. */
@@ -486,18 +505,22 @@ static const char *exceptionName(int code)
 void ox9Launch(Ox9Pipeline *p, Ox9LaunchParams *params, unsigned int width, unsigned int height, unsigned int depth)
 {
 	Ox9ErrorRecord err;
+	double t;
 
 	if (!p->pipeline || !p->sbt.raygenRecord)
 		error(INTERNAL, "launch before pipeline link and shader binding table");
 	if (!width || !height || !depth)
 		return;
 
+	t = ox9Seconds();
 	params->error = p->ctx->error;
 	CUDA_CHECK(cudaMemsetAsync(p->ctx->error, 0, sizeof(Ox9ErrorRecord), p->ctx->stream));
 	CUDA_CHECK(cudaMemcpyAsync((void *)p->params, params, sizeof(Ox9LaunchParams), cudaMemcpyHostToDevice, p->ctx->stream));
 	OX9_CHECK(optixLaunch(p->pipeline, p->ctx->stream, p->params, sizeof(Ox9LaunchParams), &p->sbt, width, height, depth));
 	CUDA_CHECK(cudaStreamSynchronize(p->ctx->stream));
 	CUDA_CHECK(cudaGetLastError());
+	p->ctx->t_launches += ox9Seconds() - t;
+	p->ctx->launches++;
 
 	CUDA_CHECK(cudaMemcpy(&err, p->ctx->error, sizeof(err), cudaMemcpyDeviceToHost));
 	if (err.count) {

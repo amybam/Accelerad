@@ -16,7 +16,12 @@ extern "C" __global__ void __raygen__rtrace()
 	const uint3 idx = optixGetLaunchIndex();
 	const uint3 dim = optixGetLaunchDimensions();
 
-	if (params.amb_mode == OX9_AMB_REDUCE) {	/* records from hemisphere samples */
+	if (params.amb_mode == OX9_AMB_ROWS) {	/* row idx.x of record idx.y */
+		if (idx.y < params.amb_todo_count)
+			ox9AmbRowSums(idx.x, idx.y);
+		return;
+	}
+	if (params.amb_mode == OX9_AMB_REDUCE) {	/* records from the row sums */
 		if (idx.x < params.amb_todo_count)
 			ox9AmbReduce(idx.x);
 		return;
@@ -26,10 +31,16 @@ extern "C" __global__ void __raygen__rtrace()
 	Ox9Ray root;
 	Ox9RayData *ray = NULL;
 	Ox9AmbSample *sample = NULL;
+	unsigned int done = 0xffffffffu;	/* collect: bit index in params.amb_done */
 	if (params.amb_mode == OX9_AMB_SAMPLE) {	/* sample idx.x of record idx.y */
 		if (idx.y >= params.amb_todo_count)
 			return;
 		const unsigned int ns2 = (unsigned int)(params.amb_ns * params.amb_ns);
+		if (params.amb_collect && params.amb_done) {
+			done = params.amb_done_base + idx.y * ns2 + idx.x;
+			if (params.amb_done[done >> 5] & (1u << (done & 31u)))
+				return;		/* found its records in an earlier round */
+		}
 		T.rng.init(idx.y * ns2 + idx.x, params.seed);
 		T.index = idx.y * ns2 + idx.x;
 		bool ok;
@@ -49,6 +60,11 @@ extern "C" __global__ void __raygen__rtrace()
 		const unsigned int index = idx.y * dim.x + idx.x;
 		if (index >= params.ray_count)
 			return;
+		if (params.amb_collect && params.amb_done) {
+			done = index;
+			if (params.amb_done[done >> 5] & (1u << (done & 31u)))
+				return;		/* found its records in an earlier round */
+		}
 		ray = &params.rays[index];
 		if (ray->dir.x == 0.0f && ray->dir.y == 0.0f && ray->dir.z == 0.0f) {	/* bogus ray: empty record */
 			if (!params.amb_collect) {
@@ -64,8 +80,14 @@ extern "C" __global__ void __raygen__rtrace()
 	}
 
 	ox9TraceRoot(T, root);
-	if (params.amb_collect)
+	if (params.amb_collect) {
+		/* The tree does not depend on the records (a lookup ends its branch
+		 * in collect launches) and records are only added, so a tree whose
+		 * lookups all found records finds them in every later round. */
+		if (!T.missed && !T.overflow && done != 0xffffffffu)
+			atomicOr(&params.amb_done[done >> 5], 1u << (done & 31u));
 		return;
+	}
 
 	if (sample) {	/* ambsample() */
 		float zd = T.length;

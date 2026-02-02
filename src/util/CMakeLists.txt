@@ -64,6 +64,16 @@ target_link_libraries(eplus_adduvf rtrad)
 add_executable(rfluxmtx rfluxmtx.c)
 target_link_libraries(rfluxmtx rtrad)
 
+if(ACCELERAD_GPU STREQUAL "OPTIX9")
+  # rfluxmtx that runs accelerad_rcontrib (falls back to rcontrib if that
+  # is not on the PATH), and genBSDF that runs accelerad_rfluxmtx.
+  add_executable(accelerad_rfluxmtx rfluxmtx.c)
+  target_compile_definitions(accelerad_rfluxmtx PRIVATE ACCELERAD)
+  target_link_libraries(accelerad_rfluxmtx rtrad)
+  install(TARGETS accelerad_rfluxmtx RUNTIME DESTINATION "bin" COMPONENT accelerad)
+  install(PROGRAMS genBSDF.pl DESTINATION "bin" RENAME "accelerad_genBSDF.pl" COMPONENT accelerad)
+endif()
+
 add_executable(evalglare evalglare.c pictool.c)
 target_link_libraries(evalglare rtrad libreetz)
 

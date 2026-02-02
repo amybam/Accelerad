@@ -39,7 +39,14 @@ typedef struct {
 	unsigned int rtcore_version;
 	unsigned int max_trace_depth;
 	Ox9ErrorRecord *error;		/* device memory, cleared before each launch */
+	double t_create;			/* wall-clock seconds, reported with -gv 1 */
+	double t_start;				/* when context creation began */
+	double t_modules;			/* module compile/load and pipeline link */
+	double t_launches;			/* optixLaunch() until the results are back */
+	unsigned int launches;
 } Ox9Context;
+
+double ox9Seconds(void);
 
 void ox9CreateContext(Ox9Context *ctx);
 void ox9DestroyContext(Ox9Context *ctx);

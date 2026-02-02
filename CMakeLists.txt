@@ -157,7 +157,18 @@ add_subdirectory(resources)
 
 install(DIRECTORY "${CMAKE_BINARY_DIR}/lib/"
   DESTINATION "lib"
+  PATTERN "CMakeLists.txt" EXCLUDE
 )
+if(ACCELERAD_GPU STREQUAL "OPTIX9")
+  # The Accelerad package's lib: device code (*.optixir) and Radiance's .cal
+  # files. Users put it first on RAYPATH.
+  install(DIRECTORY "${CMAKE_BINARY_DIR}/lib/"
+    DESTINATION "lib"
+    COMPONENT accelerad
+    PATTERN "CMakeLists.txt" EXCLUDE
+  )
+  install(FILES License.txt OPTIX9_PORT.md DESTINATION "." COMPONENT accelerad)
+endif()
 
 # copy make tests to build
 file(COPY test DESTINATION ${CMAKE_BINARY_DIR})

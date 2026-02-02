@@ -215,7 +215,22 @@ typedef struct {
 
 #define OX9_AMB_RAYS	0	/* trace params.rays */
 #define OX9_AMB_SAMPLE	1	/* trace hemisphere samples of params.amb_todo */
-#define OX9_AMB_REDUCE	2	/* make records from the samples */
+#define OX9_AMB_REDUCE	2	/* make records from the row sums and samples */
+#define OX9_AMB_ROWS	3	/* sum each row of the samples (one thread per row) */
+
+/* Sums over one row of a record's sample grid: ambHessian() and
+ * ambdirgrad() split by row so that a record's work spreads over amb_ns
+ * threads. doambient() weights samples by Y = bright(v) * d + K, with d and
+ * K known only once the average is, so each sum is kept twice: weighted by
+ * bright(v) (..b) and by 1 (..1). */
+typedef struct {
+	double hb[9], h1[9];	/* Hessian of the triangles of grid row i and i+1 */
+	double gb[3], g1[3];	/* their gradient */
+	double db[3], d1[3];	/* ambdirgrad(): sum of (p - pos) / (nrm . (p - pos)) */
+	double acol[3];		/* sum of the row's sample values */
+	int nok;			/* samples in the row that were spawned */
+	int pad;
+} Ox9AmbRow;
 
 #define OX9_AMB_NS_MAX	64	/* hemisphere divisions per axis for one record */
 
@@ -280,6 +295,10 @@ typedef struct {
 	unsigned int amb_todo_count;
 	int amb_ns;					/* sample, reduce: divisions per axis (the launch width is amb_ns^2) */
 	Ox9AmbSample *amb_samples;	/* sample, reduce: amb_ns^2 per record */
+	unsigned int *amb_done;		/* collect: one bit per launch index, set once every lookup of its
+								 * tree found a record; later rounds skip it (NULL: none) */
+	unsigned int amb_done_base;	/* collect: bit of the launch's first sample */
+	Ox9AmbRow *amb_rows;		/* rows, reduce: amb_ns per record */
 	Ox9AmbRecord *amb_out;		/* reduce: new records */
 	OptixAabb *amb_aabbs;		/* reduce: their bounds */
 

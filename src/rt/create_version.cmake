@@ -37,6 +37,14 @@ if(HOSTNAME)
   )
 endif()
 
+# Builds for distribution can replace the builder's user and host names.
+if(DEFINED ENV{ACCELERAD_BUILD_USER})
+  set(WHO_STR "$ENV{ACCELERAD_BUILD_USER}")
+endif()
+if(DEFINED ENV{ACCELERAD_BUILD_HOST})
+  set(HOST_STR "$ENV{ACCELERAD_BUILD_HOST}")
+endif()
+
 file(READ "${VERSION_IN_FILE}" VERSION)
 string(STRIP "${VERSION}" VERSION)
 set(CONTENTS "Accelerad ${VERSION} lastmod ${DATE_STR} by ${WHO_STR} on ${HOST_STR} (based on RADIANCE ${RADIANCE_VERSION} by G. Ward)")
