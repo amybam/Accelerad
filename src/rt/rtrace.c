@@ -409,6 +409,10 @@ setoutput(				/* set up output tables */
 				(*table == oputr) | (*table == oputR) |
 				(*table == oputx) | (*table == oputX))
 			error(WARNING, "-orRxX options incompatible with -I+ and -i+");
+#ifdef ACCELERAD
+		if (use_optix && *table == oputR)
+			error(WARNING, "-oR is approximated by the effective distance (-oX) on the GPU");
+#endif
 	}
 }
 

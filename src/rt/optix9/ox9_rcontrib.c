@@ -21,6 +21,36 @@
 #include "ox9_scene.h"
 #include "ox9_calc.h"
 
+/* Fill mods[i] for each of the count modifier names (modname[] order) and
+ * compile their bin expressions into *code (malloc'ed, *ncode instructions). */
+static void ox9CalcCompile(LUTAB *modifiers, const char **names, int count, Ox9Modifier *mods, Ox9Op **code, size_t *ncode)
+{
+	Ox9Code c;
+	int i;
+
+	memset(&c, 0, sizeof(c));
+	for (i = 0; i < count; i++) {
+		MODCONT *mp = (MODCONT *)lu_find(modifiers, names[i])->data;
+		mods[i].start_bin = mp->start_bin;
+		mods[i].nbins = mp->nbins;
+		mods[i].nvars = 0;
+		if (mp->binv->type == NUM)
+			mods[i].entry = -1;	/* single bin */
+		else {
+			set_eparams((char *)mp->params);
+			mods[i].entry = ox9CalcCompileBin(&c, mp->modname, mp->binv, &mods[i].nvars);
+		}
+	}
+	if (!c.count) {		/* never empty */
+		c.op = (Ox9Op *)calloc(1, sizeof(Ox9Op));
+		if (!c.op)
+			error(SYSTEM, "out of memory compiling expressions");
+		c.count = 1;
+	}
+	*code = c.op;
+	*ncode = c.count;
+}
+
 #define OX9_CONTRIB_BYTES	((size_t)1 << 30)	/* output buffer per launch */
 
 extern void done_contrib(void);

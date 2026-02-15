@@ -496,8 +496,8 @@ static const char *exceptionName(int code)
 	case OPTIX_EXCEPTION_CODE_TRACE_DEPTH_EXCEEDED: return "trace depth exceeded";
 	case OX9_EXC_STACK: return "ray tree deeper than the GPU ray stack";
 	case OX9_EXC_RAYS: return "ray tree has too many rays";
-	case OX9_EXC_CALC: return "bin expression nested too deeply";
-	case OX9_EXC_UNDEF: return "bin expression uses an undefined variable or function";
+	case OX9_EXC_CALC: return ".cal expression (bin, pattern or material function) nested too deeply";
+	case OX9_EXC_UNDEF: return ".cal expression (bin, pattern or material function) uses an undefined variable or function";
 	default: return code >= 0 ? "user exception" : "OptiX exception";
 	}
 }

@@ -38,6 +38,16 @@ typedef struct {
 	float weight;			/* rweight */
 	float length;			/* rxt: effective distance */
 	float mirrored_length;	/* rmt: mirrored distance */
+	/* First intersection, for the rtrace outputs L, p, N, n, c, s, m and M:
+	 * the surface as shading left it (rflips gives the parity of its flips) */
+	float3 hit_p;			/* rop */
+	float3 hit_n;			/* ron */
+	float3 hit_pert;		/* pert */
+	float hit_t;			/* rot, FHUGE for none */
+	float hit_rod;			/* rod */
+	float hit_u, hit_v;		/* uv */
+	int hit_obj;			/* Ox9Object hit, -2 - source for a distant source, -1 for none */
+	int hit_flips;			/* rflips & 1 */
 } Ox9RayData;
 
 /* First device exception of a launch, reported to the host after it. */
@@ -65,9 +75,33 @@ typedef struct {
 	float r0, r1;		/* sphere: radius in r0; cone and ring: radii */
 	float length;		/* cone: axis length */
 	int cmod;			/* rcontrib: index of the object's modifier in contrib_mods, -1 if not tracked */
+	unsigned int clip;	/* bit of the object's modifier among those antimatter clips, 0 if none */
 } Ox9Object;
 
 #define OX9_OF_AMBEXCL	1	/* excluded from the ambient calculation (-ae, -ai) */
+#define OX9_OF_MESH		2	/* mesh triangles: normal from the vertices, vertex normals and (u,v) */
+
+/* Where geometry is placed: one entry per OptiX instance (its instanceId).
+ * Entry 0 is the scene itself. Octree instances and meshes add entries, one
+ * per placement, nested instances flattened (Radiance's o_instance() and
+ * o_mesh() rules: the outermost instance with a modifier shades every
+ * surface below it with that modifier). */
+typedef struct {
+	int obj;			/* object that shades every hit (instance or mesh with a modifier), -1 for the hit's own */
+	int has_xf;			/* functions see coordinates through xf (Radiance r->rox) */
+	float bxf[12];		/* r->rox->b: world to local, rows 0-3 of Radiance's 4x4 (row vectors) */
+	float bsca;
+	float fxf[12];		/* r->rox->f: local to world */
+	float fsca;
+	int placed;			/* geometry is transformed (not the scene's identity placement) */
+} Ox9Instance;
+
+/* Per-vertex attributes of mesh triangles (Radiance MESHVERT). */
+typedef struct {
+	float3 n;			/* vertex normal (MT_N) */
+	float u, v;			/* local coordinates (MT_UV) */
+	int fl;				/* MT_* flags */
+} Ox9VertAttr;
 
 /* Materials. arg layout follows the Radiance real arguments, except:
  * light, illum, glow and spot keep r g b (and glow radius or spot angle) in
@@ -75,25 +109,57 @@ typedef struct {
  * arg[7] and focal length in arg[8]. */
 #define OX9_MF_TRANSP	1	/* istransp(): ignored by the -i irradiance hack */
 #define OX9_MF_UNHANDLED	2	/* no GPU support: treated as black */
+#define OX9_MF_BRTDIR	4	/* BRTDfunc whose red BRTD is not "0": direct() always */
 
 typedef struct {
-	int type;			/* Radiance MAT_* */
-	int func;			/* index into functions, -1 if none */
-	int alt;			/* illum/mirror alternate material: index, -1 none, -2 void */
+	int type;			/* Radiance MAT_*, or OX9_MAT_MIX */
+	int func;			/* mix: coefficient function; -1 if none */
+	int alt;			/* illum/mirror alternate material, mix foreground: index, -1 none, -2 void */
 	int flags;			/* OX9_MF_* */
+	int mods;			/* first pattern or texture applied (raytexture()), -1 for none */
+	int alt2;			/* mix background: index, -1 none */
+	int func2, func3;	/* more functions: see getMaterial() in ox9_scene.c; antimatter: func2 holds
+						 * the bits of the modifiers it clips (Ox9Object.clip) */
 	float arg[10];
 } Ox9Material;
 
-/* Pattern functions (brightfunc/colorfunc) the GPU evaluates. */
+/* A mixfunc whose foreground or background is a material: shade with both,
+ * weighted by its coefficient (raymixture()). Not a Radiance type number. */
+#define OX9_MAT_MIX		1000
+
+/* Patterns and textures applied before a material shades (raytexture()),
+ * a linked list in params.mods. */
+typedef struct {
+	int kind;			/* OX9_MOD_* */
+	int func;			/* index into functions */
+	int next;			/* next modifier, -1 at the end */
+	int fore, back;		/* mix: the two lists mixed (-1 for none) */
+	int pad[3];
+} Ox9Mod;
+
+#define OX9_MOD_BRIGHT	1	/* brightfunc: pcol *= value */
+#define OX9_MOD_COLOR	2	/* colorfunc: pcol *= (r, g, b) */
+#define OX9_MOD_TEXTURE	3	/* texfunc: pert += (dx, dy, dz) in world coordinates */
+#define OX9_MOD_MIX		4	/* mixfunc of two pattern lists */
+
+/* Functions the GPU evaluates: the sky generators' (exact ports) and any
+ * other .cal expression (compiled by ox9_calc.c). */
 #define OX9_F_SKYBRIGHT	1	/* skybr in skybright.cal (gensky) */
 #define OX9_F_PEREZLUM	2	/* skybright in perezlum.cal (gendaylit) */
+#define OX9_F_CALC		3	/* compiled expressions */
 
 typedef struct {
 	int type;			/* OX9_F_* */
-	int pad[3];
-	float arg[12];		/* real arguments of the pattern */
-	float xform[9];		/* row-major 3x3 applied to directions (inverse transform) */
-	float pad2[3];
+	int entry;			/* OX9_F_CALC: first instruction in params.func_code */
+	int nout;			/* OX9_F_CALC: values the program returns */
+	int pad;
+	float arg[12];		/* real arguments of the pattern (sky functions) */
+	float xform[9];		/* sky functions: row-major 3x3 applied to directions (inverse transform) */
+	float bsca;			/* f->bxp->sca */
+	float bxf[12];		/* f->bxp: rows 0-3 of Radiance's 4x4 (row vectors), world to function space */
+	float fxf[12];		/* f->fxp (textures): function space to world */
+	float fsca;			/* f->fxp->sca */
+	int pad2[3];
 } Ox9Function;
 
 /* Light sources: a copy of Radiance's source[] after marksources() and
@@ -132,13 +198,14 @@ typedef struct {
 typedef struct {
 	int op;				/* OX9_OP_* */
 	int a, b;			/* operands (meaning depends on op) */
-	float f;			/* constant */
+	int pad;
+	double f;			/* constant */
 } Ox9Op;
 
 enum {
-	OX9_OP_END,			/* return the top of the stack as the bin value */
+	OX9_OP_END,			/* done: the bin value is the top of the stack (rcontrib) */
 	OX9_OP_NUM,			/* push f */
-	OX9_OP_CHAN,		/* push ray channel a ($1 to $27, see func.c chanvalue()) */
+	OX9_OP_CHAN,		/* push ray channel a ($1 to $27, see func.c chanvalue(); OX9_CHAN_* beyond) */
 	OX9_OP_ARG,			/* push argument a (1-based) of the current function */
 	OX9_OP_NEG, OX9_OP_ADD, OX9_OP_SUB, OX9_OP_MUL, OX9_OP_DIV, OX9_OP_POW,
 	OX9_OP_LIB,			/* replace the top a values with library function b of them */
@@ -149,17 +216,34 @@ enum {
 	OX9_OP_VAR,			/* push variable slot a, evaluating its code at b first if not yet cached */
 	OX9_OP_CALL,		/* call the function at b with the top a values as arguments */
 	OX9_OP_RET,			/* return from a function or variable evaluation */
-	OX9_OP_UNDEF		/* an undefined variable or function: fatal, as on the CPU */
+	OX9_OP_UNDEF,		/* an undefined variable or function: fatal, as on the CPU */
+	OX9_OP_OUT,			/* pop the value of output a */
+	OX9_OP_IN,			/* push input a (arguments of a function called by name, as funvalue()) */
+	OX9_OP_FADDR,		/* push the address b of a function (a function passed as an argument) */
+	OX9_OP_CALLARG,		/* call the function whose address is argument b, with the top a values */
+	OX9_OP_ARGTAB		/* arg(n) with a computed n: pop n; the a OX9_OP_NUM entries that follow hold the real arguments */
 };
 
 /* Library functions for OX9_OP_LIB */
 enum {
 	OX9_LIB_SQRT, OX9_LIB_SIN, OX9_LIB_COS, OX9_LIB_TAN, OX9_LIB_ASIN, OX9_LIB_ACOS,
 	OX9_LIB_ATAN, OX9_LIB_ATAN2, OX9_LIB_EXP, OX9_LIB_LOG, OX9_LIB_LOG10, OX9_LIB_FLOOR,
-	OX9_LIB_CEIL, OX9_LIB_RAND, OX9_LIB_ERF, OX9_LIB_ERFC, OX9_LIB_MIN, OX9_LIB_MAX
+	OX9_LIB_CEIL, OX9_LIB_RAND, OX9_LIB_ERF, OX9_LIB_ERFC, OX9_LIB_MIN, OX9_LIB_MAX,
+	OX9_LIB_NOISE3, OX9_LIB_NOISE3X, OX9_LIB_NOISE3Y, OX9_LIB_NOISE3Z, OX9_LIB_FNOISE3
 };
 
-#define OX9_CALC_VARS	64	/* variables one bin program may cache */
+/* Channels beyond Radiance's $1 to $27: the variables m_brdf.c and
+ * m_brdf2.c set for *func and *data materials (setbrdfunc()). */
+#define OX9_CHAN_NXP	28
+#define OX9_CHAN_NYP	29
+#define OX9_CHAN_NZP	30
+#define OX9_CHAN_RDOTP	31
+#define OX9_CHAN_CRP	32
+#define OX9_CHAN_CGP	33
+#define OX9_CHAN_CBP	34
+
+#define OX9_CALC_VARS	128	/* variables one program may cache */
+#define OX9_CALC_OUT	9	/* values one program may return */
 
 /* Radiance ray type flags (ray.h) */
 #define OX9_PRIMARY		01
@@ -246,8 +330,14 @@ typedef struct {
 	const Ox9Object *objects;
 	const int *tri_obj;			/* triangle -> object */
 	const int *custom_obj;		/* custom primitive -> object */
+	const Ox9Instance *instances;	/* instanceId -> placement */
+	const float3 *vertices;		/* triangle vertices (all geometry sets) */
+	const uint3 *indices;		/* triangle -> vertices */
+	const Ox9VertAttr *vattr;	/* mesh vertex attributes, parallel to vertices (NULL if no mesh) */
 	const Ox9Material *materials;
 	const Ox9Function *functions;
+	const Ox9Mod *mods;			/* patterns and textures of materials */
+	const Ox9Op *func_code;		/* compiled .cal expressions of functions */
 	const Ox9Source *sources;
 	int source_count;
 	int lamb;					/* index of the Lambertian material for -i and -I */
@@ -308,8 +398,8 @@ typedef struct {
 /* User exception codes (raised with optixThrowException or recorded directly) */
 #define OX9_EXC_STACK	1		/* ray tree deeper than the tracer's stack */
 #define OX9_EXC_RAYS	2		/* ray tree larger than max_rays */
-#define OX9_EXC_CALC	3		/* bin expression nested too deeply */
-#define OX9_EXC_UNDEF	4		/* bin expression reached an undefined variable or function */
+#define OX9_EXC_CALC	3		/* .cal expression nested too deeply */
+#define OX9_EXC_UNDEF	4		/* .cal expression reached an undefined variable or function */
 
 #ifdef __cplusplus
 }

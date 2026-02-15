@@ -1,48 +1,54 @@
 /*
- *  ox9_calc.c - compile rcontrib bin expressions (-b) for the GPU.
+ *  ox9_calc.c - compile Radiance calc expressions for the GPU.
  *
- *  Radiance evaluates a bin expression with its calc interpreter
- *  (calexpr.c, caldefn.c, calfunc.c) once for each ray that reaches a tracked
- *  modifier. Here each modifier's expression tree, with every variable and
- *  function it uses, becomes a small stack program (Ox9Op) that the device
- *  runs (ox9_radiance.cuh, ox9CalcRun). The semantics follow the CPU:
+ *  Radiance evaluates rcontrib bin expressions, and the .cal functions of
+ *  patterns, textures, mixtures and *func materials, with its calc
+ *  interpreter (calexpr.c, caldefn.c, calfunc.c). Here the expression trees
+ *  the CPU parsed, with every variable and function they use, become a
+ *  small stack program (Ox9Op) that the device runs (ox9_radiance.cuh,
+ *  ox9CalcRun). The semantics follow the CPU:
  *  - variables are evaluated at most once per evaluation and then cached;
  *  - if() and select() evaluate only the argument they return;
  *  - library functions return 0 where the CPU reports a domain or range
- *    error, and so does division by zero.
+ *    error, and so does division by zero;
+ *  - functions can be passed as arguments (dot(D,N) in rayinit.cal);
+ *  - arg(n) and A1, A2 ... read the modifier's real arguments, baked into
+ *    the program, which is compiled per modifier;
+ *  - noise3(), noise3x/y/z() and fnoise3() are ports of noise3.c.
  *  One difference: arguments of user-defined functions are evaluated when
  *  the function is called rather than when first used. That only matters
  *  for an argument that is never used and fails, or never ends.
  *
- *  Programs are compiled per modifier, after its -p parameters are set, so
- *  parameters are baked in as constants. Expressions the GPU cannot
- *  evaluate (functions passed as arguments, arg(), noise and prism
- *  functions) stop rcontrib with an error that suggests -g-.
+ *  rcontrib's programs (ox9_rcontrib.c) are compiled per modifier, after
+ *  its -p parameters are set, so parameters are baked in as constants. Expressions the GPU
+ *  cannot evaluate (library functions passed as arguments when they take
+ *  a variable number of arguments, and the prism functions) stop rcontrib
+ *  with an error that suggests -g-; for a pattern or material they make the
+ *  host warn and leave the modifier out.
  */
 
 #include "accelerad_copyright.h"
 
 #include <stdlib.h>
 #include <string.h>
+#include <setjmp.h>
 
 #include "ray.h"
 #include "calcomp.h"
+#include "otypes.h"
 #include "func.h"
-#include "lookup.h"
-#include "rcontrib.h"
 #include "ox9.h"
 #include "ox9_calc.h"
 
-#define MAXDEFS	256			/* variables and functions in one program */
+#define MAXDEFS	512			/* variables and functions in one program */
+#define NLIBS	(OX9_LIB_FNOISE3 + 1)
 
 typedef struct {
-	Ox9Op *op;
-	size_t count, cap;
-} Code;
-
-typedef struct {
-	const char *modname;
-	Code *code;
+	const char *what;		/* the modifier, for messages */
+	Ox9Code *code;
+	OBJREC *fobj;			/* arg(n) reads its real arguments; NULL in rcontrib's world context */
+	int brdf;				/* NxP ... CbP are channels */
+	jmp_buf *fail;			/* warn and return here instead of stopping, if set */
 	VARDEF *def[MAXDEFS];	/* variables and functions used */
 	int is_func[MAXDEFS];
 	int entry[MAXDEFS];		/* code address, -1 until compiled */
@@ -50,27 +56,35 @@ typedef struct {
 	int nvars;				/* variable slots used */
 	int slot[MAXDEFS];		/* variable slot */
 	int infunc;				/* compiling a function body (ARG allowed) */
+	int stub[NLIBS];		/* library functions passed as arguments: stub address, -1 if none */
 } Compiler;
 
-static int emit(Code *c, int op, int a, int b, double f)
+static int emit(Ox9Code *c, int op, int a, int b, double f)
 {
 	if (c->count == c->cap) {
 		c->cap = c->cap ? 2 * c->cap : 256;
 		c->op = (Ox9Op *)realloc(c->op, c->cap * sizeof(Ox9Op));
 		if (!c->op)
-			error(SYSTEM, "out of memory compiling bin expressions");
+			error(SYSTEM, "out of memory compiling expressions");
 	}
 	c->op[c->count].op = op;
 	c->op[c->count].a = a;
 	c->op[c->count].b = b;
-	c->op[c->count].f = (float)f;
+	c->op[c->count].pad = 0;
+	c->op[c->count].f = f;
 	return (int)c->count++;
 }
 
 static void unsupported(Compiler *k, const char *what)
 {
+	if (k->fail) {
+		sprintf(errmsg, "%s uses %s, which the OptiX 9 backend cannot evaluate; "
+			"the GPU leaves it out (use -g- to run on the CPU)", k->what, what);
+		error(WARNING, errmsg);
+		longjmp(*k->fail, 1);
+	}
 	sprintf(errmsg, "bin expression for modifier '%s' uses %s, which the OptiX 9 backend "
-		"cannot evaluate; use -g- to run on the CPU", k->modname, what);
+		"cannot evaluate; use -g- to run on the CPU", k->what, what);
 	error(USER, errmsg);
 }
 
@@ -100,9 +114,61 @@ static const struct { const char *name; int lib; int nargs; } library[] = {
 	{ "log", OX9_LIB_LOG, 1 }, { "log10", OX9_LIB_LOG10, 1 }, { "floor", OX9_LIB_FLOOR, 1 },
 	{ "ceil", OX9_LIB_CEIL, 1 }, { "rand", OX9_LIB_RAND, 1 }, { "erf", OX9_LIB_ERF, 1 },
 	{ "erfc", OX9_LIB_ERFC, 1 }, { "min", OX9_LIB_MIN, -1 }, { "max", OX9_LIB_MAX, -1 },
+	{ "noise3", OX9_LIB_NOISE3, 3 }, { "noise3x", OX9_LIB_NOISE3X, 3 },
+	{ "noise3y", OX9_LIB_NOISE3Y, 3 }, { "noise3z", OX9_LIB_NOISE3Z, 3 },
+	{ "fnoise3", OX9_LIB_FNOISE3, 3 },
 };
+#define NLIBRARY	((int)(sizeof(library) / sizeof(library[0])))
+
+static int findLibrary(const char *name)
+{
+	int i;
+	for (i = 0; i < NLIBRARY; i++)
+		if (!strcmp(name, library[i].name))
+			return i;
+	return -1;
+}
+
+/* The channel of a variable m_brdf.c sets (setbrdfunc()), or 0. */
+static int brdfChannel(const char *name)
+{
+	static const struct { const char *name; int chan; } vars[] = {
+		{ "NxP", OX9_CHAN_NXP }, { "NyP", OX9_CHAN_NYP }, { "NzP", OX9_CHAN_NZP },
+		{ "RdotP", OX9_CHAN_RDOTP }, { "CrP", OX9_CHAN_CRP }, { "CgP", OX9_CHAN_CGP },
+		{ "CbP", OX9_CHAN_CBP },
+	};
+	size_t n = strcspn(name, "`");	/* the name without its context */
+	int i;
+	for (i = 0; i < (int)(sizeof(vars) / sizeof(vars[0])); i++)
+		if (strlen(vars[i].name) == n && !strncmp(name, vars[i].name, n))
+			return vars[i].chan;
+	return 0;
+}
 
 static void compileExpr(Compiler *k, EPNODE *ep);
+
+/* arg(n), as l_arg() in func.c */
+static void compileArg(Compiler *k, EPNODE *nexp)
+{
+	OBJREC *m = k->fobj;
+	int i;
+	if (!m)
+		unsupported(k, "arg() outside a modifier");
+	if (nexp->type == NUM) {
+		const int n = (int)(nexp->v.num + .5);
+		if (n < 1)
+			emit(k->code, OX9_OP_NUM, 0, 0, (double)m->oargs.nfargs);
+		else if (n > m->oargs.nfargs)
+			emit(k->code, OX9_OP_UNDEF, 0, 0, 0.0);	/* "missing real argument": fatal if evaluated */
+		else
+			emit(k->code, OX9_OP_NUM, 0, 0, m->oargs.farg[n - 1]);
+		return;
+	}
+	compileExpr(k, nexp);
+	emit(k->code, OX9_OP_ARGTAB, m->oargs.nfargs, 0, 0.0);
+	for (i = 0; i < m->oargs.nfargs; i++)
+		emit(k->code, OX9_OP_NUM, 0, 0, m->oargs.farg[i]);
+}
 
 static void compileCall(Compiler *k, EPNODE *ep)
 {
@@ -111,11 +177,19 @@ static void compileCall(Compiler *k, EPNODE *ep)
 	const char *name;
 	int nargs = 0, i;
 
-	if (fn->type != VAR)
-		unsupported(k, "a function passed as an argument");
-	dp = fn->v.ln;
 	for (arg = fn->sibling; arg; arg = arg->sibling)
 		nargs++;
+	if (fn->type == ARG) {	/* a function passed as an argument */
+		if (!k->infunc)
+			unsupported(k, "a function argument outside a function");
+		for (arg = fn->sibling; arg; arg = arg->sibling)
+			compileExpr(k, arg);
+		emit(k->code, OX9_OP_CALLARG, nargs, fn->v.chan, 0.0);
+		return;
+	}
+	if (fn->type != VAR)
+		unsupported(k, "an unknown kind of function call");
+	dp = fn->v.ln;
 
 	if (dp->def != NULL && dp->def->v.kid->type == FUNC) {	/* user-defined */
 		const int d = defIndex(k, dp, 1);
@@ -162,18 +236,23 @@ static void compileCall(Compiler *k, EPNODE *ep)
 		k->code->op[table + nargs - 1].a = (int)k->code->count;
 		return;
 	}
-	for (i = 0; i < (int)(sizeof(library) / sizeof(library[0])); i++)
-		if (!strcmp(name, library[i].name)) {
-			if (library[i].nargs > 0 ? nargs != library[i].nargs : nargs < 1) {
-				char what[128];
-				sprintf(what, "%.64s() with %d arguments", name, nargs);
-				unsupported(k, what);
-			}
-			for (arg = fn->sibling; arg; arg = arg->sibling)
-				compileExpr(k, arg);
-			emit(k->code, OX9_OP_LIB, nargs, library[i].lib, 0.0);
-			return;
+	if (!strcmp(name, "arg")) {
+		if (nargs != 1)
+			unsupported(k, "arg() without one argument");
+		compileArg(k, fn->sibling);
+		return;
+	}
+	if ((i = findLibrary(name)) >= 0) {
+		if (library[i].nargs > 0 ? nargs != library[i].nargs : nargs < 1) {
+			char what[128];
+			sprintf(what, "%.64s() with %d arguments", name, nargs);
+			unsupported(k, what);
 		}
+		for (arg = fn->sibling; arg; arg = arg->sibling)
+			compileExpr(k, arg);
+		emit(k->code, OX9_OP_LIB, nargs, library[i].lib, 0.0);
+		return;
+	}
 	{
 		char what[128];
 		sprintf(what, "the function %.64s()", name);
@@ -204,8 +283,28 @@ static void compileExpr(Compiler *k, EPNODE *ep)
 	case VAR: {
 		VARDEF *dp = ep->v.ln;
 		EPNODE *rhs;
-		if (dp->def == NULL || dp->def->v.kid->type != SYM) {
+		int ch;
+		if (k->brdf && (ch = brdfChannel(dp->name)) > 0) {
+			emit(k->code, OX9_OP_CHAN, ch, 0, 0.0);
+			return;
+		}
+		if (dp->def == NULL) {
+			int lib;
+			if (dp->lib != NULL && (lib = findLibrary(dp->lib->fname)) >= 0 && library[lib].nargs > 0) {
+				emit(k->code, OX9_OP_FADDR, 1, lib, 0.0);	/* a library function passed as an argument */
+				return;
+			}
+			if (dp->lib != NULL)
+				unsupported(k, "a library function passed as an argument");
 			/* The CPU stops only if the variable is evaluated, so do the same. */
+			emit(k->code, OX9_OP_UNDEF, 0, 0, 0.0);
+			return;
+		}
+		if (dp->def->v.kid->type == FUNC) {	/* a function passed as an argument */
+			emit(k->code, OX9_OP_FADDR, 0, defIndex(k, dp, 1), 0.0);
+			return;
+		}
+		if (dp->def->v.kid->type != SYM) {
 			emit(k->code, OX9_OP_UNDEF, 0, 0, 0.0);
 			return;
 		}
@@ -232,59 +331,121 @@ static void compileExpr(Compiler *k, EPNODE *ep)
 	}
 }
 
-/* Compile one modifier's bin expression; returns its entry point. */
-static int compileModifier(Code *code, MODCONT *mp, int *nvars)
+static void initCompiler(Compiler *k, Ox9Code *code, const char *what, OBJREC *fobj, int brdf)
 {
-	Compiler k;
-	int entry, d, i, done;
+	int i;
+	memset(k, 0, sizeof(*k));
+	k->what = what;
+	k->code = code;
+	k->fobj = fobj;
+	k->brdf = brdf;
+	for (i = 0; i < NLIBS; i++)
+		k->stub[i] = -1;
+}
 
-	memset(&k, 0, sizeof(k));
-	k.modname = mp->modname;
-	k.code = code;
-	entry = (int)code->count;
-	compileExpr(&k, mp->binv);
-	emit(code, OX9_OP_END, 0, 0, 0.0);
-	do {				/* bodies of the variables and functions used */
+/* Compile the bodies of the variables and functions used, the stubs of
+ * library functions passed as arguments, and resolve addresses from first. */
+static void finish(Compiler *k, int first)
+{
+	int d, i, done;
+	do {
 		done = 1;
-		for (d = 0; d < k.ndefs; d++) {
+		for (d = 0; d < k->ndefs; d++) {
 			EPNODE *def;
-			if (k.entry[d] >= 0)
+			if (k->entry[d] >= 0)
 				continue;
 			done = 0;
-			def = k.def[d]->def;
-			k.entry[d] = (int)code->count;
-			k.infunc = k.is_func[d];
-			compileExpr(&k, def->v.kid->sibling);
-			emit(code, OX9_OP_RET, 0, 0, 0.0);
+			def = k->def[d]->def;
+			k->entry[d] = (int)k->code->count;
+			k->infunc = k->is_func[d];
+			compileExpr(k, def->v.kid->sibling);
+			emit(k->code, OX9_OP_RET, 0, 0, 0.0);
 		}
 	} while (!done);
-	for (i = entry; i < (int)code->count; i++)	/* resolve calls */
-		if (code->op[i].op == OX9_OP_VAR || code->op[i].op == OX9_OP_CALL)
-			code->op[i].b = k.entry[code->op[i].b];
+	for (i = first; i < (int)k->code->count; i++)	/* stubs: ARG 1 .. n, LIB, RET */
+		if (k->code->op[i].op == OX9_OP_FADDR && k->code->op[i].a == 1 && k->stub[k->code->op[i].b] < 0) {
+			const int lib = k->code->op[i].b;
+			int j;
+			k->stub[lib] = (int)k->code->count;
+			for (j = 1; j <= library[lib].nargs; j++)
+				emit(k->code, OX9_OP_ARG, j, 0, 0.0);
+			emit(k->code, OX9_OP_LIB, library[lib].nargs, library[lib].lib, 0.0);
+			emit(k->code, OX9_OP_RET, 0, 0, 0.0);
+		}
+	for (i = first; i < (int)k->code->count; i++) {	/* resolve calls */
+		Ox9Op *op = &k->code->op[i];
+		if (op->op == OX9_OP_VAR || op->op == OX9_OP_CALL)
+			op->b = k->entry[op->b];
+		else if (op->op == OX9_OP_FADDR) {
+			op->b = op->a ? k->stub[op->b] : k->entry[op->b];
+			op->a = 0;
+		}
+	}
+}
+
+int ox9CalcCompileBin(Ox9Code *code, const char *what, EPNODE *ep, int *nvars)
+{
+	Compiler k;
+	int entry;
+
+	initCompiler(&k, code, what, NULL, 0);
+	entry = (int)code->count;
+	compileExpr(&k, ep);
+	emit(code, OX9_OP_END, 0, 0, 0.0);
+	finish(&k, entry);
 	*nvars = k.nvars;
 	return entry;
 }
 
-void ox9CalcCompile(LUTAB *modifiers, const char **names, int count, Ox9Modifier *mods, Ox9Op **code, size_t *ncode)
+int ox9CalcCompileFunc(Ox9Code *code, OBJREC *m, EPNODE **ep, int n, int brdf, char **fnames, int nf, int nin)
 {
-	Code c;
-	int i;
+	Compiler k;
+	jmp_buf fail;
+	char what[256];
+	const size_t start = code->count;
+	int i, j, entry;
 
-	memset(&c, 0, sizeof(c));
-	for (i = 0; i < count; i++) {
-		MODCONT *mp = (MODCONT *)lu_find(modifiers, names[i])->data;
-		mods[i].start_bin = mp->start_bin;
-		mods[i].nbins = mp->nbins;
-		mods[i].nvars = 0;
-		if (mp->binv->type == NUM)
-			mods[i].entry = -1;	/* single bin */
-		else {
-			set_eparams((char *)mp->params);
-			mods[i].entry = compileModifier(&c, mp, &mods[i].nvars);
-		}
+	sprintf(what, "%s \"%.200s\"", ofun[m->otype].funame, m->oname);
+	initCompiler(&k, code, what, m, brdf);
+	k.fail = &fail;
+	if (setjmp(fail)) {
+		code->count = start;	/* drop what was compiled */
+		return -1;
 	}
-	if (!c.count)
-		emit(&c, OX9_OP_END, 0, 0, 0.0);	/* never empty */
-	*code = c.op;
-	*ncode = c.count;
+	if (n + nf > OX9_CALC_OUT)
+		unsupported(&k, "too many expressions");
+	entry = (int)code->count;
+	for (i = 0; i < n; i++) {
+		compileExpr(&k, ep[i]);
+		emit(code, OX9_OP_OUT, i, 0, 0.0);
+	}
+	for (j = 0; j < nf; j++) {	/* funvalue(fnames[j], nin, inputs) */
+		const char *fname = fnames[j];
+		VARDEF *vp;
+		if (fname[0] == '0' && !fname[1]) {	/* m_brdf(): "0" is zero */
+			emit(code, OX9_OP_NUM, 0, 0, 0.0);
+			emit(code, OX9_OP_OUT, n + j, 0, 0.0);
+			continue;
+		}
+		vp = varlookup((char *)fname);
+		if (vp == NULL || vp->def == NULL || vp->def->v.kid->type != FUNC) {
+			const int lib = vp != NULL && vp->lib != NULL ? findLibrary(vp->lib->fname) : -1;
+			if (lib < 0 || library[lib].nargs != nin) {
+				char why[128];
+				sprintf(why, "the function %.64s()", fname);
+				unsupported(&k, why);
+			}
+			for (i = 0; i < nin; i++)
+				emit(code, OX9_OP_IN, i, 0, 0.0);
+			emit(code, OX9_OP_LIB, nin, library[lib].lib, 0.0);
+		} else {
+			for (i = 0; i < nin; i++)
+				emit(code, OX9_OP_IN, i, 0, 0.0);
+			emit(code, OX9_OP_CALL, nin, defIndex(&k, vp, 1), 0.0);
+		}
+		emit(code, OX9_OP_OUT, n + j, 0, 0.0);
+	}
+	emit(code, OX9_OP_END, 0, 0, 0.0);
+	finish(&k, entry);
+	return entry;
 }

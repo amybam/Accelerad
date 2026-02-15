@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "ray.h"
+#include "source.h"
 #include "ox9.h"
 #include "ox9_scene.h"
 
@@ -30,7 +31,7 @@ static void getRay(Ox9RayData *data, const RAY *ray)
 	data->mirrored_length = (float)ray->rmt;
 }
 
-static void setRay(RAY *ray, const Ox9RayData *data)
+static void setRay(RAY *ray, const Ox9RayData *data, const Ox9Scene *scene)
 {
 	setcolor(ray->rcol, data->val.x, data->val.y, data->val.z);
 	setcolor(ray->mcol, data->mirror.x, data->mirror.y, data->mirror.z);
@@ -38,6 +39,22 @@ static void setRay(RAY *ray, const Ox9RayData *data)
 	ray->rweight = data->weight;
 	ray->rxt = data->length;
 	ray->rmt = data->mirrored_length;
+	/* first intersection (outputs L, p, N, n, c, s, m and M) */
+	ray->rot = data->hit_t >= 0.99f * (float)FHUGE ? FHUGE : data->hit_t;
+	ray->rop[0] = data->hit_p.x; ray->rop[1] = data->hit_p.y; ray->rop[2] = data->hit_p.z;
+	ray->ron[0] = data->hit_n.x; ray->ron[1] = data->hit_n.y; ray->ron[2] = data->hit_n.z;
+	ray->pert[0] = data->hit_pert.x; ray->pert[1] = data->hit_pert.y; ray->pert[2] = data->hit_pert.z;
+	ray->rod = data->hit_rod;
+	ray->uv[0] = data->hit_u;
+	ray->uv[1] = data->hit_v;
+	ray->rflips = data->hit_flips;
+	ray->rox = NULL;
+	if (data->hit_obj >= 0 && (size_t)data->hit_obj < scene->hit_ro_count)
+		ray->ro = (OBJREC *)scene->hit_ro[data->hit_obj];
+	else if (data->hit_obj <= -2 && -2 - data->hit_obj < nsources)
+		ray->ro = source[-2 - data->hit_obj].so;
+	else
+		ray->ro = NULL;
 }
 
 /**
@@ -86,7 +103,7 @@ void computeOptix(const size_t width, const size_t height, const unsigned int im
 
 	ox9BufferDownload(&ray_buffer, data);
 	for (i = 0u; i < size; i++)
-		setRay(&rays[i], &data[i]);
+		setRay(&rays[i], &data[i], &scene);
 	free(data);
 
 	ox9BufferFree(&ray_buffer);

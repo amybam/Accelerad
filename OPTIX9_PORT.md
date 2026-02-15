@@ -18,6 +18,7 @@ OptiX SDK 9.0 and CUDA 13.2), which current drivers support.
 | P5 | rpict | **done** |
 | P6 | Irradiance cache (`-aa` > 0) | **done** |
 | P7 | Performance, packaging | **done** |
+| P8 | Meshes, instances, `.cal` patterns and textures, `*func` and anisotropic materials, dielectric, antimatter, rtrace first-hit outputs | **done** |
 
 `rtrace -g+` computes direct lighting (`-ab 0`) on the GPU and matches `-g-`
 to about 1e-6 relative. With
@@ -68,7 +69,9 @@ take, as in Radiance's calc; recursion is fine to a depth of about 150
 (reinhart, reinhartb, tregenza, klems_*) give the same bins as the CPU.
 Bin expressions run in float, so a ray almost on a bin boundary can land in
 the next bin. Not supported (rcontrib stops with an error suggesting `-g-`):
-functions passed as arguments, `arg()`, and the noise and prism functions.
+library functions that take a variable number of arguments (`max`, `min`,
+`select`) passed as arguments, and the prism functions (P8 added functions
+passed as arguments, `arg()` and the noise functions).
 An undefined name stops rcontrib only if it is evaluated, as on the CPU.
 Ambient follows the P3 rules; rcontrib forces `-aa 0 -as 0` anyway. On the
 lights room with sun and sky, 100,000 `-I -ab 2 -ad 1024` sensors with 146
@@ -85,7 +88,7 @@ Sources smaller than a pixel are drawn in afterwards by Radiance's own
 `rpict -g- -ps 1` pixel for pixel (to the RGBE step) in every view type.
 `-z` depths are the effective distance `rxt`; Radiance switches to the
 mirrored distance (`rmt`) where mirror reflection dominates a pixel, which
-the GPU does not track yet (as with rtrace `-or`/`-ox`), so depths seen in
+the GPU does not track (see rtrace `-oR` below), so depths seen in
 mirrors and through glass can differ. With `-u+` the GPU's random numbers
 change from run to run, as on the CPU. A 1920 x 1280 picture of the lights
 room takes 3.1 s at `-ab 0` (about 8 times one CPU core; start-up and the
@@ -122,12 +125,45 @@ room and a closed box at `-ab 3 -aa .1`). A 1920 x 1280 picture of the
 lights room with sun and sky at `-ab 3 -aa .1 -ad 1024` takes 3.5 s (31,000
 records) against 102 s for `rpict -g- -ps 1`, about 29 times.
 
-Not yet handled (rtrace warns "no GPU support for ..." and the object or
-modifier contributes nothing): meshes, instances, textures and any other
-pattern or function file, `mixfunc`/`mixdata`, dielectric, BSDF and the
-`*func`/`*data` materials, antimatter. `-or`/`-ox` (mirrored outputs) are
-zero. Random sampling (rough specular, `-dj`) uses a different generator from
-Radiance, so those values agree only statistically.
+Scene features (P8):
+
+- Meshes (`obj2mesh`, with vertex normals and texture coordinates, `-oc`
+  gives Lu, Lv) and instances, nested to any depth, with their transforms
+  (scale, rotation, mirroring) and modifier overrides. Each octree or mesh
+  file becomes one geometry set, built once however often it is placed.
+- `.cal` functions: `colorfunc`, `brightfunc`, `texfunc` and `mixfunc` with
+  their transforms, aliases (`alias` with and without a modifier), and the
+  functions of the materials below. Expressions are compiled per object, as
+  rcontrib's bin expressions are, and run in double on the device. Calc
+  library functions (`noise3`, `fnoise3`, `rand`, `select`, `hermite`...)
+  are supported; so are functions passed as arguments where they are known
+  when the scene is translated. A pattern is evaluated once per ray hit,
+  like Radiance's `raytexture()`; mixtures follow `mx_func()`.
+- Materials: `plasfunc`, `metfunc`, `transfunc` and `BRTDfunc` (with their
+  `.cal` BRDFs, called once per source sample as `dirbrdf()` does),
+  `plastic2`, `metal2` and `trans2` (anisotropic, with orientation functions
+  and `-ss` sampling), `dielectric` (Fresnel, transmission and its medium:
+  the extinction of the ray's own medium is applied over its length, as in
+  `rayparticipate()`), `interface`, and `antimatter` (clip sets as in
+  `m_clip()`, up to 32 clipped modifiers per scene; more warn).
+- rtrace outputs of the first intersection: `-oL`, `-op`, `-oN`, `-on`
+  (perturbed normal), `-oc` (texture coordinates), `-os`, `-om`, `-oM`
+  (including `M-Tri` for mesh triangles with their own material, and the
+  source for a distant source); `-or`/`-ox` split the value into the mirror
+  part (`mcol`, the subtree of the ray that Radiance's materials make the
+  mirror ray) and the rest, as on the CPU. `-oR` (mirrored distance) is
+  approximated by the effective distance `-oX` (rtrace warns).
+
+Not handled (rtrace warns "no GPU support for ..." and the object or
+modifier contributes nothing): `colordata`, `brightdata`, `colorpict`,
+`colortext`, `brighttext`, `texdata`, `mixdata`, `mixtext`, `mixpict`;
+`BSDF`, `aBSDF`, `plasdata`, `metdata`, `transdata`, `ashik2`, `mist`,
+`prism1` and `prism2`. A global medium (`-me`, `-ma`) is ignored with a
+warning. Ambient records are made in launches of their own, so their rays
+start outside any medium or clip set (only scenes with dielectric media or
+antimatter at ambient sample points are affected). Random sampling (rough
+specular, `-dj`) uses a different generator from Radiance, so those values
+agree only statistically.
 
 ## Building (Windows)
 
@@ -259,10 +295,10 @@ a multi-GPU machine needs it. The tools use CUDA device 0; set
 | `src/rt/optix9/ox9.h`, `ox9_context.c` | host layer: context, device buffers, modules (OptiX-IR/PTX from `RAYPATH`), pipelines, shader binding tables, launches; all errors go through Radiance's `error()` |
 | `src/rt/optix9/ox9_params.h` | launch parameters shared by host and device (replaces OptiX 6 scoped variables) |
 | `src/rt/optix9/ox9_scene.c` | scene translation: objects, materials, functions and the source table to device buffers; triangle and custom-primitive GAS under one IAS |
-| `src/rt/optix9/ox9_radiance.cuh` | device port of Radiance's ray tree: `rayorigin`, `raytrans`, `m_normal`, `m_glass`, `m_mirror`, `m_light`, `direct`, source partitioning, sky functions |
+| `src/rt/optix9/ox9_radiance.cuh` | device port of Radiance's ray tree: `rayorigin`, `raytrans`, `m_normal`, `m_glass`, `m_mirror`, `m_light`, `m_brdf`, `m_brdf2`, `m_aniso`, `m_dielectric`, `m_clip`, `direct`, source partitioning, patterns, sky functions |
 | `src/rt/optix9/ox9_device.h`, `*.cu` | device programs |
 | `src/rt/optix9/ox9_rtrace.c`, `ox9_rpict.c`, `ox9_rcontrib.c` | tool entry points (`computeOptix`, `renderOptix`, `contribOptix`) |
-| `src/rt/optix9/ox9_calc.c` | rcontrib bin expressions compiled to device stack programs |
+| `src/rt/optix9/ox9_calc.c` | `.cal` expressions (rcontrib bins, patterns, textures, material functions) compiled to device stack programs |
 | `src/rt/optix9/ox9_ambient.c` | irradiance cache: collect, sample and reduce launches, record acceleration structure |
 | `src/rt/optix_*.c`, `src/rt/*.cu` | original OptiX 6 code, kept as the reference for the port (built only with `ACCELERAD_GPU=OPTIX6`) |
 
@@ -286,7 +322,9 @@ a multi-GPU machine needs it. The tools use CUDA device 0; set
   code keeps one call site per path: one shading call in `ox9Evaluate()`
   (the `-I` root included), and source partitions come from an iterator
   rather than a callback. With several call sites the module took 217 s to
-  compile on first use instead of 5 s. A trace reached from a function with
+  compile on first use instead of 5 s. Likewise every material fills in an
+  `Ox9DirDat` and `ox9Shade()` calls `direct()` once after the material
+  (four call sites took the first compile from 64 s to 306 s). A trace reached from a function with
   several callers (an irradiance cache lookup inside `ox9Ambient()`, which
   every material calls) crashed large launches with "misaligned address",
   so lookups are pushed on the ray stack and run from the loop, like

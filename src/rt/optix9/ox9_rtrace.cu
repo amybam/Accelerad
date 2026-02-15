@@ -71,6 +71,11 @@ extern "C" __global__ void __raygen__rtrace()
 				ray->val = make_float3(0.0f, 0.0f, 0.0f);
 				ray->mirror = ray->val;
 				ray->length = ray->mirrored_length = 0.0f;
+				ray->hit_p = ray->hit_n = ray->hit_pert = ray->val;
+				ray->hit_t = OX9_FHUGE;
+				ray->hit_rod = ray->hit_u = ray->hit_v = 0.0f;
+				ray->hit_obj = -1;
+				ray->hit_flips = 0;
 			}
 			return;
 		}
@@ -108,9 +113,18 @@ extern "C" __global__ void __raygen__rtrace()
 		return;
 	}
 	ray->val = T.value;
-	ray->mirror = make_float3(0.0f, 0.0f, 0.0f);	/* -or/-ox are not supported yet */
+	ray->mirror = T.mirror;
 	ray->length = T.length;
-	ray->mirrored_length = T.length;
+	ray->mirrored_length = T.length;	/* -oR: approximated by -oX (see OPTIX9_PORT.md) */
+	ray->hit_p = T.hit_p;
+	ray->hit_n = T.hit_n;
+	ray->hit_pert = T.hit_pert;
+	ray->hit_t = T.hit_t;
+	ray->hit_rod = T.hit_rod;
+	ray->hit_u = T.hit_u;
+	ray->hit_v = T.hit_v;
+	ray->hit_obj = T.hit_obj;
+	ray->hit_flips = T.hit_flips;
 }
 
 /* ---- Hits ---- */
@@ -120,21 +134,71 @@ extern "C" __global__ void __miss__radiance()
 	/* Ox9Hit.obj stays -1 */
 }
 
+/* An object-space normal in world space, as Radiance's multv3(ron, f.xfm)
+ * followed by normalize(); the placement transforms are rotations, uniform
+ * scales and mirrors, for which that equals the normal transform. */
+static __forceinline__ __device__ float3 ox9WorldNormal(float3 n, int inst)
+{
+	if (!params.instances[inst].placed)
+		return n;	/* untouched: renormalizing a unit vector with fast math can lengthen it */
+	n = optixTransformNormalFromObjectToWorldSpace(n);
+	normalizeLen(n);
+	return n;
+}
+
+/* The fields every hit sets; obj is the geometric object. */
+static __forceinline__ __device__ void ox9HitCommon(Ox9Hit *hit, int obj)
+{
+	hit->t = optixGetRayTmax();
+	hit->inst = (int)optixGetInstanceId();
+	const int ovr = params.instances[hit->inst].obj;
+	hit->obj = ovr >= 0 ? ovr : obj;	/* an instance with a modifier shades its contents */
+	hit->pert = make_float3(0.0f, 0.0f, 0.0f);
+	hit->u = hit->v = 0.0f;
+}
+
 extern "C" __global__ void __closesthit__triangle()
 {
 	Ox9Hit *hit = ox9GetPrd<Ox9Hit>();
-	hit->t = optixGetRayTmax();
-	hit->obj = params.tri_obj[optixGetPrimitiveIndex()];
-	hit->n = params.objects[hit->obj].normal;
+	const unsigned int prim = optixGetPrimitiveIndex();
+	const int obj = params.tri_obj[prim];
+	ox9HitCommon(hit, obj);
+	const Ox9Object &o = params.objects[obj];
+	if (!(o.flags & OX9_OF_MESH)) {
+		hit->n = ox9WorldNormal(o.normal, hit->inst);
+		return;
+	}
+	/* o_mesh(): normal from the vertex order, then vertex normals and (u,v) */
+	const uint3 t = params.indices[prim];
+	const float3 v0 = params.vertices[t.x], v1 = params.vertices[t.y], v2 = params.vertices[t.z];
+	hit->n = cross(v0 - v2, v1 - v0);
+	normalizeLen(hit->n);
+	hit->n = ox9WorldNormal(hit->n, hit->inst);
+	const Ox9VertAttr &a0 = params.vattr[t.x], &a1 = params.vattr[t.y], &a2 = params.vattr[t.z];
+	const int fl = a0.fl & a1.fl & a2.fl;
+	if (!(fl & 06))		/* MT_N | MT_UV */
+		return;
+	const float2 b = optixGetTriangleBarycentrics();
+	const float w0 = 1.0f - b.x - b.y, w1 = b.x, w2 = b.y;
+	if (fl & 02) {		/* MT_N */
+		float3 pn = a0.n * w0 + a1.n * w1 + a2.n * w2;
+		normalizeLen(pn);
+		pn = ox9WorldNormal(pn, hit->inst);
+		if (dot(pn, pn) > 0.0f)
+			hit->pert = pn - hit->n;
+	}
+	if (fl & 04) {		/* MT_UV */
+		hit->u = a0.u * w0 + a1.u * w1 + a2.u * w2;
+		hit->v = a0.v * w0 + a1.v * w1 + a2.v * w2;
+	}
 }
 
 extern "C" __global__ void __closesthit__custom()
 {
 	Ox9Hit *hit = ox9GetPrd<Ox9Hit>();
-	hit->t = optixGetRayTmax();
-	hit->obj = params.custom_obj[optixGetPrimitiveIndex()];
-	hit->n = make_float3(__uint_as_float(optixGetAttribute_0()),
-		__uint_as_float(optixGetAttribute_1()), __uint_as_float(optixGetAttribute_2()));
+	ox9HitCommon(hit, params.custom_obj[optixGetPrimitiveIndex()]);
+	hit->n = ox9WorldNormal(make_float3(__uint_as_float(optixGetAttribute_0()),
+		__uint_as_float(optixGetAttribute_1()), __uint_as_float(optixGetAttribute_2())), hit->inst);
 }
 
 /* ---- Custom primitive intersection ---- */

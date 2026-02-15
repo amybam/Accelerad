@@ -12,11 +12,17 @@ extern "C" {
 
 typedef struct {
 	Ox9Buffer objects, tri_obj, custom_obj, materials, functions, sources;
+	Ox9Buffer mods, func_code;	/* patterns and textures, compiled .cal functions */
 	Ox9Buffer vertices, indices, aabbs, instances;
-	CUdeviceptr gas_triangles, gas_custom, ias;
+	Ox9Buffer placements;		/* Ox9Instance per instance ID */
+	Ox9Buffer vattr;			/* mesh vertex attributes (empty without meshes) */
+	CUdeviceptr *gas_bufs, ias;	/* one GAS per geometry set and kind */
+	int gas_count;
 	OptixTraversableHandle top;	/* 0 for an empty scene */
 	int source_count;
 	int lamb;
+	void **hit_ro;			/* host: OBJREC *, r->ro of a hit on each object (Ox9RayData.hit_obj) */
+	size_t hit_ro_count;
 } Ox9Scene;
 
 /* Translate the loaded octree (objects, materials, sources) and build its
