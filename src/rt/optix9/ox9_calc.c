@@ -421,27 +421,35 @@ int ox9CalcCompileFunc(Ox9Code *code, OBJREC *m, EPNODE **ep, int n, int brdf, c
 	}
 	for (j = 0; j < nf; j++) {	/* funvalue(fnames[j], nin, inputs) */
 		const char *fname = fnames[j];
+		int in0 = 0, na = nin;
 		VARDEF *vp;
 		if (fname[0] == '0' && !fname[1]) {	/* m_brdf(): "0" is zero */
 			emit(code, OX9_OP_NUM, 0, 0, 0.0);
 			emit(code, OX9_OP_OUT, n + j, 0, 0.0);
 			continue;
 		}
+		if (nin < 0) {		/* p_cdata(), p_pdata(): one input or all three */
+			if (fundefined((char *)fname) < 3)
+				in0 = j, na = 1;
+			else
+				na = 3;
+		}
 		vp = varlookup((char *)fname);
 		if (vp == NULL || vp->def == NULL || vp->def->v.kid->type != FUNC) {
-			const int lib = vp != NULL && vp->lib != NULL ? findLibrary(vp->lib->fname) : -1;
-			if (lib < 0 || library[lib].nargs != nin) {
+			LIBR *lp = vp != NULL ? vp->lib : liblookup((char *)fname);
+			const int lib = lp != NULL ? findLibrary(lp->fname) : -1;
+			if (lib < 0 || library[lib].nargs != na) {
 				char why[128];
 				sprintf(why, "the function %.64s()", fname);
 				unsupported(&k, why);
 			}
-			for (i = 0; i < nin; i++)
-				emit(code, OX9_OP_IN, i, 0, 0.0);
-			emit(code, OX9_OP_LIB, nin, library[lib].lib, 0.0);
+			for (i = 0; i < na; i++)
+				emit(code, OX9_OP_IN, in0 + i, 0, 0.0);
+			emit(code, OX9_OP_LIB, na, library[lib].lib, 0.0);
 		} else {
-			for (i = 0; i < nin; i++)
-				emit(code, OX9_OP_IN, i, 0, 0.0);
-			emit(code, OX9_OP_CALL, nin, defIndex(&k, vp, 1), 0.0);
+			for (i = 0; i < na; i++)
+				emit(code, OX9_OP_IN, in0 + i, 0, 0.0);
+			emit(code, OX9_OP_CALL, na, defIndex(&k, vp, 1), 0.0);
 		}
 		emit(code, OX9_OP_OUT, n + j, 0, 0.0);
 	}

@@ -13,6 +13,7 @@ extern "C" {
 typedef struct {
 	Ox9Buffer objects, tri_obj, custom_obj, materials, functions, sources;
 	Ox9Buffer mods, func_code;	/* patterns and textures, compiled .cal functions */
+	Ox9Buffer data, words;		/* data arrays and pictures; their values, texts and fonts */
 	Ox9Buffer vertices, indices, aabbs, instances;
 	Ox9Buffer placements;		/* Ox9Instance per instance ID */
 	Ox9Buffer vattr;			/* mesh vertex attributes (empty without meshes) */

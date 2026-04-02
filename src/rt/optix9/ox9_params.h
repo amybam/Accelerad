@@ -120,6 +120,9 @@ typedef struct {
 	int alt2;			/* mix background: index, -1 none */
 	int func2, func3;	/* more functions: see getMaterial() in ox9_scene.c; antimatter: func2 holds
 						 * the bits of the modifiers it clips (Ox9Object.clip) */
+	int src;			/* mixture: how its coefficient is found (OX9_SRC_*) */
+	int data;			/* OX9_SRC_DATA, OX9_SRC_PICT: first Ox9Data; OX9_SRC_TEXT: Ox9Text offset in
+						 * params.words; plasdata, metdata, transdata: the Ox9Data */
 	float arg[10];
 } Ox9Material;
 
@@ -134,8 +137,50 @@ typedef struct {
 	int func;			/* index into functions */
 	int next;			/* next modifier, -1 at the end */
 	int fore, back;		/* mix: the two lists mixed (-1 for none) */
-	int pad[3];
+	int src;			/* OX9_SRC_*: where the values come from */
+	int func2;			/* OX9_SRC_DATA, OX9_SRC_PICT: function applied to the data values */
+	int data;			/* first Ox9Data, or the Ox9Text offset in params.words */
 } Ox9Mod;
+
+/* Where a pattern's, texture's or mixture's values come from:
+ * OX9_SRC_FUNC: func's outputs (*func types).
+ * OX9_SRC_DATA: func gives the coordinates, datavalue() of each Ox9Data
+ *   (1 or 3, consecutive), then func2 (the sarg functions) of those values
+ *   (brightdata, colordata, texdata, mixdata).
+ * OX9_SRC_PICT: as DATA, with the coordinates swapped (colorpict, mixpict).
+ * OX9_SRC_TEXT: the Ox9Text at data: foreground or background values
+ *   (brighttext, colortext; mixtext: 1 or 0). */
+#define OX9_SRC_FUNC	0
+#define OX9_SRC_DATA	1
+#define OX9_SRC_PICT	2
+#define OX9_SRC_TEXT	3
+
+/* A data array (getdata(), getpict()), interpolated by datavalue(). Values
+ * and point lists live in params.words: floats, or COLRs for pictures. */
+#define OX9_MAXDDIM		5
+typedef struct {
+	int nd;				/* dimensions */
+	int type;			/* 0 float data, 1 2 3 the red, green or blue of a picture's COLRs */
+	int arr;			/* first value in params.words */
+	int pad;
+	struct {
+		float org, siz;	/* coordinate domain */
+		int ne;			/* number of elements */
+		int p;			/* irregular points: first in params.words; -1 for evenly spaced */
+	} dim[OX9_MAXDDIM];
+} Ox9Data;
+
+/* A text pattern (text.c) in params.words, all 32-bit words:
+ *   float anchor[3], right[3], down[3], scale (the x scale of intext()),
+ *   float fore[3], back[3] (brighttext: the brightness three times;
+ *     mixtext: 1 and 0), int nlines, int font (offset of its Ox9Font),
+ *   then per line: int width, int nchars, then nchars spacings and nchars
+ *   characters.
+ * A font: 256 glyph offsets (0 for none), each glyph: int nverts, left,
+ *   right, top, bottom, then 2 * nverts coordinates. */
+#define OX9_TEXT_NLINES	16
+#define OX9_TEXT_FONT	17
+#define OX9_TEXT_LINES	18
 
 #define OX9_MOD_BRIGHT	1	/* brightfunc: pcol *= value */
 #define OX9_MOD_COLOR	2	/* colorfunc: pcol *= (r, g, b) */
@@ -338,6 +383,8 @@ typedef struct {
 	const Ox9Function *functions;
 	const Ox9Mod *mods;			/* patterns and textures of materials */
 	const Ox9Op *func_code;		/* compiled .cal expressions of functions */
+	const Ox9Data *data;		/* data arrays and pictures */
+	const unsigned int *words;	/* their values, texts and fonts */
 	const Ox9Source *sources;
 	int source_count;
 	int lamb;					/* index of the Lambertian material for -i and -I */

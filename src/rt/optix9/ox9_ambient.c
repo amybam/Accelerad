@@ -71,7 +71,11 @@ static struct {
 	clock_t time;
 	double t_collect, t_sample, t_reduce, t_build;	/* -gv 1 breakdown, seconds */
 	unsigned int rounds;
+	size_t loaded;			/* records read from the ambient file (-af) */
+	size_t saved;			/* records before this one are in the ambient file */
 } amb;
+
+
 
 /* Launch and add the time to *total. */
 static void timedLaunch(Ox9Pipeline *pipe, Ox9LaunchParams *p, unsigned int w, unsigned int h, double *total)
@@ -336,6 +340,125 @@ static void satisfy(Ox9Pipeline *pipe, int level, const AmbSource *src)
 	}
 }
 
+extern void avsave(AMBVAL *av);	/* ambient.c (ACCELERAD): insert and save a value */
+
+/* Is there an ambient file (-af) that setambient() opened? */
+static int ambientFile(void)
+{
+	return ambfile != NULL && ambfile[0] && ambacc > FTINY;
+}
+
+/* The bounds of a record, as the reduce launch makes them. */
+static void recordBox(const Ox9AmbRecord *r, OptixAabb *box)
+{
+	const float ext = (float)ambacc * r->rad[1] * 1.001f + 1e-6f;
+	box->minX = r->pos.x - ext; box->maxX = r->pos.x + ext;
+	box->minY = r->pos.y - ext; box->maxY = r->pos.y + ext;
+	box->minZ = r->pos.z - ext; box->maxZ = r->pos.z + ext;
+}
+
+/* Load the records of the ambient file into the cache (setambient() has
+ * already checked and opened it, and truncated a corrupted end). */
+static void loadAmbientFile(void)
+{
+	FILE *fp;
+	AMBVAL av;
+	Ox9AmbRecord *rec = NULL;
+	OptixAabb *box = NULL;
+	size_t n = 0, cap = 0;
+
+	if (!ambientFile() || (fp = fopen(ambfile, "rb")) == NULL)
+		return;
+	if (checkheader(fp, AMBFMT, NULL) < 0 || !hasambmagic(fp)) {
+		fclose(fp);
+		return;
+	}
+	while (readambval(&av, fp)) {
+		FVECT v;
+		Ox9AmbRecord *r;
+		if (n == cap) {
+			cap = cap ? 2 * cap : 4096;
+			rec = (Ox9AmbRecord *)realloc(rec, cap * sizeof(*rec));
+			box = (OptixAabb *)realloc(box, cap * sizeof(*box));
+			if (!rec || !box)
+				error(SYSTEM, "out of memory loading the ambient file");
+		}
+		r = rec + n;
+		memset(r, 0, sizeof(*r));
+		r->pos.x = av.pos[0]; r->pos.y = av.pos[1]; r->pos.z = av.pos[2];
+		decodedir(v, av.ndir);
+		r->ndir = make_float3_host(v);
+		decodedir(v, av.udir);
+		r->udir = make_float3_host(v);
+		r->val.x = colval(av.val, RED); r->val.y = colval(av.val, GRN); r->val.z = colval(av.val, BLU);
+		r->rad[0] = av.rad[0];
+		r->rad[1] = av.rad[1];
+		r->gpos[0] = av.gpos[0];
+		r->gpos[1] = av.gpos[1];
+		r->gdir[0] = av.gdir[0];
+		r->gdir[1] = av.gdir[1];
+		r->weight = av.weight;
+		r->lvl = av.lvl;
+		r->corral = av.corral;
+		recordBox(r, box + n);
+		n++;
+	}
+	fclose(fp);
+	if (n) {
+		growBuffer(&amb.records, sizeof(Ox9AmbRecord), n);
+		growBuffer(&amb.aabbs, sizeof(OptixAabb), n);
+		CUDA_CHECK(cudaMemcpy((void *)amb.records.ptr, rec, n * sizeof(*rec), cudaMemcpyHostToDevice));
+		CUDA_CHECK(cudaMemcpy((void *)amb.aabbs.ptr, box, n * sizeof(*box), cudaMemcpyHostToDevice));
+		amb.count = amb.loaded = amb.saved = n;
+		buildRecords();
+	}
+	free(rec);
+	free(box);
+}
+
+/* Append the records made since the last call to the ambient file. */
+static void saveRecords(void)
+{
+	Ox9AmbRecord *rec;
+	size_t n, i;
+
+	if (!ambientFile() || amb.count <= amb.saved)
+		return;
+	n = amb.count - amb.saved;
+	rec = (Ox9AmbRecord *)malloc(n * sizeof(*rec));
+	if (!rec)
+		error(SYSTEM, "out of memory saving ambient records");
+	CUDA_CHECK(cudaMemcpy(rec, (const void *)(amb.records.ptr + amb.saved * sizeof(*rec)), n * sizeof(*rec),
+		cudaMemcpyDeviceToHost));
+	for (i = 0; i < n; i++) {
+		const Ox9AmbRecord *r = rec + i;
+		AMBVAL av;
+		FVECT v;
+		if (r->lvl < 0)
+			continue;		/* failed: no record */
+		memset(&av, 0, sizeof(av));
+		av.pos[0] = r->pos.x; av.pos[1] = r->pos.y; av.pos[2] = r->pos.z;
+		VCOPY(v, (&r->ndir.x));
+		av.ndir = encodedir(v);
+		VCOPY(v, (&r->udir.x));
+		av.udir = encodedir(v);
+		av.lvl = (short)r->lvl;
+		av.weight = r->weight;
+		av.rad[0] = r->rad[0];
+		av.rad[1] = r->rad[1];
+		setcolor(av.val, r->val.x, r->val.y, r->val.z);
+		av.gpos[0] = r->gpos[0];
+		av.gpos[1] = r->gpos[1];
+		av.gdir[0] = r->gdir[0];
+		av.gdir[1] = r->gdir[1];
+		av.corral = r->corral;
+		if (ambvalOK(&av))
+			avsave(&av);
+	}
+	free(rec);
+	amb.saved = amb.count;
+}
+
 void ox9AmbientPrepare(Ox9Context *ctx, Ox9Pipeline *pipe, Ox9LaunchParams *params, unsigned int width, unsigned int height)
 {
 	AmbSource src;
@@ -351,6 +474,7 @@ void ox9AmbientPrepare(Ox9Context *ctx, Ox9Pipeline *pipe, Ox9LaunchParams *para
 		ox9BufferCreate(&amb.requests, sizeof(Ox9AmbRequest), REQUEST_MAX);
 		ox9BufferCreate(&amb.request_count, sizeof(unsigned int), 1u);
 		ox9BufferCreate(&amb.misses, sizeof(unsigned int), 1u);
+		loadAmbientFile();
 	} else if (amb.ctx != ctx)
 		error(INTERNAL, "irradiance cache used with two GPU contexts");
 
@@ -363,6 +487,7 @@ void ox9AmbientPrepare(Ox9Context *ctx, Ox9Pipeline *pipe, Ox9LaunchParams *para
 	src.width = width;
 	src.height = height;
 	satisfy(pipe, 0, &src);
+	saveRecords();
 
 	ox9BufferClear(&amb.misses);
 	params->amb_mode = OX9_AMB_RAYS;
@@ -386,6 +511,10 @@ void ox9AmbientReport(void)
 		sprintf(errmsg + strlen(errmsg), "%s%lu", i ? ", " : "", (unsigned long)amb.made[i]);
 	sprintf(errmsg + strlen(errmsg), " by level) in %.3f s; %u lookups sampled without a record\n",
 		(double)amb.time / CLOCKS_PER_SEC, misses);
+	if (amb.loaded) {
+		eputs(errmsg);
+		sprintf(errmsg, "irradiance cache: %lu records loaded from \"%s\"\n", (unsigned long)amb.loaded, ambfile);
+	}
 	eputs(errmsg);
 	sprintf(errmsg, "irradiance cache: %u rounds; collect %.3f s, sample %.3f s, reduce %.3f s, build %.3f s\n",
 		amb.rounds, amb.t_collect, amb.t_sample, amb.t_reduce, amb.t_build);

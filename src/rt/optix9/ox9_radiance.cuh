@@ -63,6 +63,9 @@
 #define OX9_MAT_MFUNC		22
 #define OX9_MAT_TFUNC		34
 #define OX9_MAT_BRTDF		35
+#define OX9_MAT_PDATA		38
+#define OX9_MAT_MDATA		39
+#define OX9_MAT_TDATA		40
 #define OX9_MAT_DIELECTRIC	16
 #define OX9_MAT_INTERFACE	20
 #define OX9_MAT_CLIP		42
@@ -916,12 +919,188 @@ static __device__ int ox9EvalFunc(int fi, const Ox9Ray &r, const Ox9Surf &s, dou
 	return ox9CalcStatus(ox9CalcRun(params.func_code, f.entry, c, NULL, out, NULL));
 }
 
-/* One pattern or texture: p_bfunc(), p_cfunc(), t_func(). A compute error
- * skips it, as the CPU does after its "compute error" warning. */
+/* datavalue(): data array di interpolated at pt[]. Each dimension weighs
+ * its two neighbouring elements linearly (extrapolating one division, then
+ * tapering off harmonically), so the recursion of data.c is a sum over the
+ * corners of the cell. */
+static __device__ double ox9DataValue(int di, const double *pt)
+{
+	const Ox9Data &d = params.data[di];
+	int idx[OX9_MAXDDIM];
+	double w[OX9_MAXDDIM][2];
+	for (int k = 0; k < d.nd; k++) {
+		const int ne = d.dim[k].ne;
+		double x;
+		int i;
+		if (d.dim[k].p < 0) {		/* evenly spaced points */
+			x = (pt[k] - (double)d.dim[k].org) / (double)d.dim[k].siz;
+			x *= (double)(ne - 1);
+			i = (int)x;
+			if (i < 0)
+				i = 0;
+			else if (i > ne - 2)
+				i = ne - 2;
+		} else {					/* unevenly spaced points */
+			const float *p = (const float *)(params.words + d.dim[k].p);
+			int lower, upper;
+			if (d.dim[k].siz > 0.0f) {
+				lower = 0;
+				upper = ne;
+			} else {
+				lower = ne;
+				upper = 0;
+			}
+			do {
+				i = (lower + upper) >> 1;
+				if (pt[k] >= (double)p[i])
+					lower = i;
+				else
+					upper = i;
+			} while (i != (lower + upper) >> 1);
+			if (i > ne - 2)
+				i = ne - 2;
+			x = i + (pt[k] - (double)p[i]) / ((double)p[i + 1] - (double)p[i]);
+		}
+		if (x > i + 2) {			/* (2*y1-y0)/(x-(i-1)) */
+			const double q = 1.0 / (x - (i - 1));
+			w[k][0] = -q;
+			w[k][1] = 2.0 * q;
+		} else if (x < i - 1) {		/* (2*y0-y1)/(i-x) */
+			const double q = 1.0 / (i - x);
+			w[k][0] = 2.0 * q;
+			w[k][1] = -q;
+		} else {
+			w[k][0] = (i + 1) - x;
+			w[k][1] = x - i;
+		}
+		idx[k] = i;
+	}
+	double sum = 0.0;
+	for (int corner = 0; corner < (1 << d.nd); corner++) {
+		unsigned long long off = 0ull;
+		double wt = 1.0;
+		for (int k = 0; k < d.nd; k++) {	/* later dimensions change faster */
+			const int bit = (corner >> k) & 1;
+			off = off * (unsigned long long)d.dim[k].ne + (unsigned long long)(idx[k] + bit);
+			wt *= w[k][bit];
+		}
+		const unsigned int word = params.words[(unsigned long long)d.arr + off];
+		double y;
+		if (d.type == 0)
+			y = (double)__uint_as_float(word);
+		else {						/* colrval() */
+			const unsigned int e = word >> 24;
+			y = e ? ldexp((double)((word >> (8 * (d.type - 1))) & 0xffu) + 0.5, (int)e - (128 + 8)) : 0.0;
+		}
+		sum += wt * y;
+	}
+	return sum;
+}
+
+/* inglyph(): is (x, y), in [0,255), inside glyph go (0 for none)? */
+static __device__ bool ox9InGlyph(double x, double y, unsigned int go)
+{
+	if (!go)
+		return false;
+	const unsigned int *g = params.words + go;
+	int xlb = (int)x, ylb = (int)y;
+	if ((int)g[1] > xlb || (int)g[2] <= xlb ||	/* left, right, bottom, top */
+			(int)g[4] > ylb || (int)g[3] <= ylb)
+		return false;
+	xlb = xlb << 1 | 1;		/* add 1/2 to test points... */
+	ylb = ylb << 1 | 1;		/* ...so no equal comparisons */
+	int n = (int)g[0];
+	const unsigned int *p0 = g + 5 + 2 * (n - 1), *p1 = g + 5;
+	int ncross = 0;
+	while (n--) {
+		const int x0 = (int)p0[0], y0 = (int)p0[1], x1 = (int)p1[0], y1 = (int)p1[1];
+		if ((y0 << 1 > ylb) ^ (y1 << 1 > ylb)) {
+			const int tv = (x0 << 1 > xlb) | ((x1 << 1 > xlb) << 1);
+			if (tv == 3)
+				ncross++;
+			else if (tv)
+				ncross += (y1 > y0) ^ ((y0 - y) * (x1 - x) > (x0 - x) * (y1 - y));
+		}
+		p0 = p1;
+		p1 += 2;
+	}
+	return ncross & 1;
+}
+
+/* intext(): is point p (in the pattern's coordinates) inside a glyph of text to? */
+static __device__ bool ox9InText(unsigned int to, const float3 &p)
+{
+	const unsigned int *t = params.words + to;
+	const double v0 = (double)p.x - __uint_as_float(t[0]);
+	const double v1 = (double)p.y - __uint_as_float(t[1]);
+	const double v2 = (double)p.z - __uint_as_float(t[2]);
+	double x = v0 * __uint_as_float(t[3]) + v1 * __uint_as_float(t[4]) + v2 * __uint_as_float(t[5]);
+	x *= (double)__uint_as_float(t[9]);
+	int h = (int)x;
+	double y = v0 * __uint_as_float(t[6]) + v1 * __uint_as_float(t[7]) + v2 * __uint_as_float(t[8]);
+	int i = (int)y;
+	if (x < 0.0 || y < 0.0)
+		return false;
+	x -= (double)h;
+	y = ((i + 1) - y) * 255.;
+	if (i >= (int)t[OX9_TEXT_NLINES])
+		return false;
+	unsigned int lo = to + OX9_TEXT_LINES;	/* find the line */
+	for (int k = 0; k < i; k++)
+		lo += 2u + 2u * params.words[lo + 1];
+	const int width = (int)params.words[lo], len = (int)params.words[lo + 1];
+	if (h >= width)
+		return false;
+	const unsigned int font = t[OX9_TEXT_FONT];
+	for (int c = 0; c < len && (h -= (int)params.words[lo + 2 + c]) >= 0; c++)
+		if (h < 255 && ox9InGlyph(h + x, y, params.words[font + params.words[lo + 2 + len + c]]))
+			return true;
+	return false;
+}
+
+/* The values of a pattern, texture or mixture (see Ox9Mod) into out[0..2]. */
+static __device__ int ox9SrcEval(int src, int func, int func2, int data, const Ox9Ray &r, const Ox9Surf &s, double *out)
+{
+	if (src == OX9_SRC_TEXT) {	/* do_text() */
+		float3 p = s.rop;
+		const Ox9Instance &x = params.instances[s.inst];
+		if (x.has_xf)		/* multp3(v, r->rop, r->rox->b.xfm) */
+			p = f3(p.x * x.bxf[0] + p.y * x.bxf[3] + p.z * x.bxf[6] + x.bxf[9],
+				p.x * x.bxf[1] + p.y * x.bxf[4] + p.z * x.bxf[7] + x.bxf[10],
+				p.x * x.bxf[2] + p.y * x.bxf[5] + p.z * x.bxf[8] + x.bxf[11]);
+		const int side = ox9InText((unsigned int)data, p) ? 10 : 13;
+		for (int j = 0; j < 3; j++)
+			out[j] = __uint_as_float(params.words[data + side + j]);
+		return OX9_CALC_OK;
+	}
+	if (src == OX9_SRC_FUNC)
+		return ox9EvalFunc(func, r, s, out);
+	double pt[OX9_CALC_OUT], in[3];	/* p_bdata(), p_cdata(), p_pdata(), t_data(), mx_data(), mx_pdata() */
+	const int st = ox9EvalFunc(func, r, s, pt);
+	if (st != OX9_CALC_OK)
+		return st;
+	if (src == OX9_SRC_PICT) {	/* y major ordering */
+		const double t = pt[0];
+		pt[0] = pt[1];
+		pt[1] = t;
+	}
+	const Ox9Function &f2 = params.functions[func2];
+	const int nd = src == OX9_SRC_PICT ? 3 : f2.nout;
+	for (int k = 0; k < nd; k++)
+		in[k] = ox9DataValue(data + k, pt);
+	Ox9CalcRay c;
+	ox9CalcSurf(c, r, s);
+	ox9CalcXf(c, f2, s.inst);
+	return ox9CalcStatus(ox9CalcRun(params.func_code, f2.entry, c, in, out, NULL));
+}
+
+/* One pattern or texture: p_bfunc(), p_cfunc(), t_func() and their data,
+ * picture and text kinds. A compute error skips it, as the CPU does after
+ * its "compute error" warning. */
 static __device__ void ox9ApplyMod(const Ox9Mod &md, const Ox9Ray &r, const Ox9Surf &s, float3 &pcol, float3 &pert)
 {
 	double v[3];
-	if (ox9EvalFunc(md.func, r, s, v) != OX9_CALC_OK)
+	if (ox9SrcEval(md.src, md.func, md.func2, md.data, r, s, v) != OX9_CALC_OK)
 		return;
 	if (md.kind == OX9_MOD_BRIGHT)
 		pcol = pcol * (float)v[0];
@@ -954,9 +1133,9 @@ static __device__ void ox9ApplyMods(int mi, const Ox9Ray &r, Ox9Surf &s)
 		if (md.kind != OX9_MOD_MIX)
 			ox9ApplyMod(md, r, s, s.pcol, s.pert);
 		else {
-			double v;
-			if (ox9EvalFunc(md.func, r, s, &v) == OX9_CALC_OK) {	/* mx_func() */
-				const float coef = fminf(fmaxf((float)v, 0.0f), 1.0f);
+			double v[3];
+			if (ox9SrcEval(md.src, md.func, md.func2, md.data, r, s, v) == OX9_CALC_OK) {	/* mx_func() */
+				const float coef = fminf(fmaxf((float)v[0], 0.0f), 1.0f);
 				float3 pf = s.pcol, nf = s.pert, pb = s.pcol, nb = s.pert;
 				if (coef > OX9_FTINY)
 					for (int k = md.fore; k >= 0; k = params.mods[k].next)
@@ -1378,7 +1557,9 @@ static __device__ int ox9EvalBrdf(int fi, const Ox9Ray &r, const Ox9Surf &s, con
 /* BRDFDAT */
 struct Ox9BrdfDat {
 	int type;
-	int func;		/* the BRDF (BRTD for BRTDfunc) called by dirbrdf() */
+	int func;		/* the BRDF (BRTD for BRTDfunc) called by dirbrdf(); *data: the coordinates */
+	int func2;		/* *data: the BRDF of the data value */
+	int data;		/* *data: the Ox9Data, -1 for none */
 	float3 mcolor, rdiff, tdiff;
 	float rspec, trans, tspec;
 	float3 pnorm;
@@ -1403,12 +1584,20 @@ static __device__ float3 ox9DirBrdf(const Ox9BrdfDat &np, const Ox9Ray &r, const
 	const Ox9Function &f = params.functions[np.func];
 	Ox9CalcRay c;
 	ox9BrdfRay(c, f, r, s, np.pnorm, np.pdot, np.mcolor);
-	double in[4], out[3];
+	double in[4], out[OX9_CALC_OUT];
 	for (int j = 0; j < 3; j++)	/* light vector in function coordinates */
 		in[j] = (ldir.x * c.xf[j] + ldir.y * c.xf[3 + j] + ldir.z * c.xf[6 + j]) / c.sca;
 	in[3] = omega;
 	if (ox9CalcStatus(ox9CalcRun(params.func_code, f.entry, c, in, out, NULL)) != OX9_CALC_OK)
 		return cval;	/* "compute error" */
+	if (np.data >= 0) {		/* the BRDF of the interpolated data */
+		double vin[5];
+		vin[0] = ox9DataValue(np.data, out);
+		for (int j = 0; j < 4; j++)
+			vin[1 + j] = in[j];
+		if (ox9CalcStatus(ox9CalcRun(params.func_code, params.functions[np.func2].entry, c, vin, out, NULL)) != OX9_CALC_OK)
+			return cval;
+	}
 	float3 ctmp;
 	float dtmp;
 	if (np.type == OX9_MAT_BRTDF) {
@@ -1421,11 +1610,11 @@ static __device__ float3 ox9DirBrdf(const Ox9BrdfDat &np, const Ox9Ray &r, const
 	if (dtmp <= OX9_FTINY)
 		return cval;
 	if (ldot > 0.0f) {		/* reflected non-diffuse */
-		if (np.type == OX9_MAT_MFUNC)
+		if ((np.type == OX9_MAT_MFUNC) | (np.type == OX9_MAT_MDATA))
 			ctmp = ctmp * np.mcolor;
 		cval += ctmp * (ldot * omega * np.rspec);
 	} else {				/* transmitted non-diffuse */
-		if (np.type == OX9_MAT_TFUNC)
+		if ((np.type == OX9_MAT_TFUNC) | (np.type == OX9_MAT_TDATA))
 			ctmp = ctmp * np.mcolor;
 		cval += ctmp * (-ldot * omega * np.tspec);
 	}
@@ -2373,8 +2562,10 @@ static __device__ void ox9ShadeBrdf2(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, 
 	Ox9BrdfDat nd;
 	nd.type = m.type;
 	nd.func = m.func;
+	nd.func2 = m.func2;
+	nd.data = m.data;
 	nd.rspec = m.arg[3];
-	if (m.type == OX9_MAT_TFUNC) {
+	if ((m.type == OX9_MAT_TFUNC) | (m.type == OX9_MAT_TDATA)) {
 		nd.trans = m.arg[4] * (1.0f - nd.rspec);
 		nd.tspec = nd.trans * m.arg[5];
 	} else
@@ -2400,6 +2591,8 @@ static __device__ void ox9ShadeBrtdf(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, 
 	Ox9BrdfDat nd;
 	nd.type = m.type;
 	nd.func = m.func3;
+	nd.func2 = -1;
+	nd.data = -1;
 	nd.rspec = nd.tspec = 1.0f;		/* dummy values */
 	nd.trans = 0.5f;
 	float3 rdiff = s.rod > 0.0f ? f3(m.arg[0], m.arg[1], m.arg[2]) : f3(m.arg[3], m.arg[4], m.arg[5]);
@@ -2793,6 +2986,9 @@ static __device__ void ox9Shade(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, int m
 			case OX9_MAT_PFUNC:
 			case OX9_MAT_MFUNC:
 			case OX9_MAT_TFUNC:
+			case OX9_MAT_PDATA:
+			case OX9_MAT_MDATA:
+			case OX9_MAT_TDATA:
 				if constexpr (!SHADOW)
 					ox9ShadeBrdf2(T, rr, w, *m, dd);
 				break;		/* shadow rays: blocked */
@@ -2821,11 +3017,11 @@ static __device__ void ox9Shade(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, int m
 			case OX9_MAT_SPOT:
 				material = ox9ShadeLight(T, rr, w, *m);
 				break;
-			case OX9_MAT_MIX: {	/* mx_func(), raymixture() */
-				double v;
-				if (ox9EvalFunc(m->func, rr, w, &v) != OX9_CALC_OK)
+			case OX9_MAT_MIX: {	/* mx_func(), mx_data(), mx_pdata(), do_text(), raymixture() */
+				double v[3];
+				if (ox9SrcEval(m->src, m->func, m->func2, m->data, rr, w, v) != OX9_CALC_OK)
 					break;	/* "compute error": not shaded */
-				const float coef = fminf(fmaxf((float)v, 0.0f), 1.0f);
+				const float coef = fminf(fmaxf((float)v[0], 0.0f), 1.0f);
 				const float jscale = job ? j.scale : 1.0f;
 				if (coef < 1.0f - OX9_FTINY && nj < NJOBS)
 					jobs[nj++] = { m->alt2, jscale * (1.0f - coef), w.pcol, w.pert };

@@ -29,7 +29,8 @@ int ox9CalcCompileBin(Ox9Code *code, const char *what, EPNODE *ep, int *nvars);
  * NxP, NyP, NzP, RdotP, CrP, CgP and CbP are available. Calls of the nf
  * functions named in fnames (looked up in the current context, "0" for
  * zero as in m_brdf()) with nin inputs (OX9_OP_IN) follow as outputs n ..
- * n+nf-1. Returns the entry point, or -1 after a warning if the GPU cannot
+ * n+nf-1. With nin < 0, function j gets input j alone, or inputs 0 to 2 if
+ * it takes three or more arguments (p_cdata()). Returns the entry point, or -1 after a warning if the GPU cannot
  * evaluate them. */
 int ox9CalcCompileFunc(Ox9Code *code, OBJREC *m, EPNODE **ep, int n, int brdf, char **fnames, int nf, int nin);
 

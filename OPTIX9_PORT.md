@@ -19,6 +19,7 @@ OptiX SDK 9.0 and CUDA 13.2), which current drivers support.
 | P6 | Irradiance cache (`-aa` > 0) | **done** |
 | P7 | Performance, packaging | **done** |
 | P8 | Meshes, instances, `.cal` patterns and textures, `*func` and anisotropic materials, dielectric, antimatter, rtrace first-hit outputs | **done** |
+| P9 | Data arrays, pictures and text (`*data`, `*pict`, `*text`), `plasdata`/`metdata`/`transdata`, ambient files (`-af`) | **done** |
 
 `rtrace -g+` computes direct lighting (`-ab 0`) on the GPU and matches `-g-`
 to about 1e-6 relative. With
@@ -115,8 +116,8 @@ without storing a record (`-gv 1` reports the records per level and these
 lookups, typically under 0.1%). rpict keeps the records for the following
 frames of a sequence. Differences from the CPU: records sit at different
 places (made per round, not per lookup); every covering record counts (no
-octree "good enough" cutoff); `-af` ambient files are neither read nor
-written (warning); no `-as` super-sampling; at most 64 x 64 divisions per
+octree "good enough" cutoff); `-af` ambient files are read and written
+since P9 (see below); no `-as` super-sampling; at most 64 x 64 divisions per
 record; a record whose hemisphere is only partly sampled is kept with the
 smallest radii instead of being dropped. Against a 4096-division
 brute-force reference, the GPU cache's error is about the CPU cache's or
@@ -154,11 +155,31 @@ Scene features (P8):
   mirror ray) and the rest, as on the CPU. `-oR` (mirrored distance) is
   approximated by the effective distance `-oX` (rtrace warns).
 
+Data, pictures and text (P9):
+
+- `brightdata`, `colordata`, `colorpict`, `texdata`, `mixdata` and
+  `mixpict`: the host loads the files with Radiance's own `getdata()` and
+  `getpict()` (so search paths, irregular point lists, picture orientation
+  and aspect are the CPU's) and uploads the values once per file (pictures
+  as 4-byte RGBE pixels). The device interpolates as `datavalue()` does, in
+  up to five dimensions, including the extrapolation beyond the data. The
+  coordinate expressions and the functions applied to the values (`noop`,
+  `red`..., one or three arguments as `fundefined()` decides) are compiled
+  like other `.cal` functions.
+- `brighttext`, `colortext` and `mixtext`: the text (one line or a file),
+  its spacing (`uniftext()`, `proptext()`, `squeeztext()`) and the font's
+  glyphs are uploaded; the device runs `intext()` and `inglyph()`.
+- `plasdata`, `metdata` and `transdata`, as `m_brdf2()` does with a data
+  array.
+- Ambient files (`-af`) with the irradiance cache: Radiance's `setambient()`
+  still opens the file (header, settings, a corrupted end truncated); the
+  GPU loads its records into the cache before its first launch and appends
+  every record it makes in Radiance's format, so CPU and GPU runs can share
+  a file. Records that other processes add during a run are not picked up.
+
 Not handled (rtrace warns "no GPU support for ..." and the object or
-modifier contributes nothing): `colordata`, `brightdata`, `colorpict`,
-`colortext`, `brighttext`, `texdata`, `mixdata`, `mixtext`, `mixpict`;
-`BSDF`, `aBSDF`, `plasdata`, `metdata`, `transdata`, `ashik2`, `mist`,
-`prism1` and `prism2`. A global medium (`-me`, `-ma`) is ignored with a
+modifier contributes nothing): `BSDF`, `aBSDF`, `ashik2`, `mist`, `prism1`
+and `prism2`. A global medium (`-me`, `-ma`) is ignored with a
 warning. Ambient records are made in launches of their own, so their rays
 start outside any medium or clip set (only scenes with dielectric media or
 antimatter at ambient sample points are affected). Random sampling (rough
