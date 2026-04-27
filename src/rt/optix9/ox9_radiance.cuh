@@ -34,6 +34,7 @@
 #define OX9_FTINY	1e-6f
 #define OX9_FHUGE	1e10f
 #define OX9_PI		3.14159265358979323846f
+#define OX9_PI_D	3.14159265358979323846
 #define OX9_MAXSPART	64
 #define OX9_STACK	64		/* pending rays per launch index */
 #define OX9_MAXSAMP	8		/* specular samples taken from one surface (-ss > 1.5) */
@@ -66,6 +67,8 @@
 #define OX9_MAT_PDATA		38
 #define OX9_MAT_MDATA		39
 #define OX9_MAT_TDATA		40
+#define OX9_MAT_BSDF		36
+#define OX9_MAT_ABSDF		37
 #define OX9_MAT_DIELECTRIC	16
 #define OX9_MAT_INTERFACE	20
 #define OX9_MAT_CLIP		42
@@ -1690,26 +1693,197 @@ static __device__ float3 ox9DirAniso(const Ox9AnisoDat &np, const Ox9Ray &r, con
  * coefficient. Materials fill it in and ox9Shade() calls ox9Direct() once,
  * after them: everything that leads to optixTrace() is inlined at each call
  * site, so one call site keeps the module small. */
+/* ---- BSDF materials (m_bsdf.c): direct() coefficients ---- */
+
+#include "ox9_bsdf.cuh"
+
+#define OX9_BD_BSDF	0	/* dir_bsdf() */
+#define OX9_BD_BRDF	1	/* dir_brdf() */
+#define OX9_BD_BTDF	2	/* dir_btdf() */
+
+/* BSDFDAT */
+struct Ox9BsdfDat {
+	unsigned int B;		/* the BSDF in params.words */
+	int mode;			/* OX9_BD_* for direct() */
+	int passes;			/* direct() passes: a second one, dir_btdf(), from rop + offset */
+	float3 offset;
+	float3 pnorm;
+	double vray[3];
+	double sr_vpsa[2];
+	float toloc[3][3], fromloc[3][3];
+	float thick;
+	float3 cthru, rdiff, tdiff, runsamp, tunsamp;
+	float3 pcol;		/* r->pcol */
+	float rweight;		/* r->rweight */
+	float rod;			/* r->rod */
+};
+
+static __device__ bool ox9MapF(double *res, const float m[3][3], const double *in)
+{
+	double t[3];
+	for (int i = 0; i < 3; i++)
+		t[i] = m[i][0] * in[0] + m[i][1] * in[1] + m[i][2] * in[2];
+	if (ox9Normalize3(t) == 0)
+		return false;
+	res[0] = t[0]; res[1] = t[1]; res[2] = t[2];
+	return true;
+}
+
+/* bsdf_jitter() */
+static __device__ void ox9BsdfJitter(double *vres, const Ox9BsdfDat &nd, double sr_psa, Ox9Rng &rng)
+{
+	vres[0] = nd.vray[0]; vres[1] = nd.vray[1]; vres[2] = nd.vray[2];
+	if (params.specjitter < 1.f)
+		sr_psa *= params.specjitter;
+	if (sr_psa <= OX9_FTINY)
+		return;
+	vres[0] += sr_psa * (.5 - rng.uniform());
+	vres[1] += sr_psa * (.5 - rng.uniform());
+	ox9Normalize3(vres);
+}
+
+/* direct_specular_OK() */
+static __device__ __noinline__ bool ox9BsdfDirectSpecular(float3 &cval, const float3 &ldir, double omega, const Ox9BsdfDat &nd, Ox9Rng &rng)
+{
+	const unsigned int *W = params.words + nd.B;
+	cval = f3(0.0f);
+	double vsrc[3];
+	const double ld[3] = { ldir.x, ldir.y, ldir.z };
+	if (!ox9MapF(vsrc, nd.toloc, ld))
+		return false;
+	Ox9SDValue sv;
+	switch ((vsrc[2] > 0) << 1 | (nd.vray[2] > 0)) {
+	case 3:
+		if (!W[OX9_BSDF_RF]) return false;
+		sv = ox9SDLamb(W, OX9_BSDF_RLF);
+		break;
+	case 0:
+		if (!W[OX9_BSDF_RB]) return false;
+		sv = ox9SDLamb(W, OX9_BSDF_RLB);
+		break;
+	default:
+		if (!W[OX9_BSDF_TF] && !W[OX9_BSDF_TB]) return false;
+		sv = ox9SDLamb(W, OX9_BSDF_TL);
+		break;
+	}
+	double diffY;
+	float3 cdiff;
+	if (sv.Y > OX9_FTINY) {
+		sv.Y *= 1. / OX9_PI_D;
+		sv.xyz = sv.xyz * (float)(1. / OX9_PI_D);
+		diffY = sv.Y;
+		cdiff = ox9SDrgb(W, sv);
+	} else {
+		diffY = 0;
+		cdiff = f3(0.0f);
+	}
+	omega *= fabs(vsrc[2]);
+	if (((vsrc[2] > 0) ^ (nd.vray[2] > 0)) && bright(nd.cthru) > OX9_FTINY) {	/* indirect over-counting */
+		const double dx = vsrc[0] + nd.vray[0], dy = vsrc[1] + nd.vray[1];
+		const unsigned int dfp = ox9SDtdf(W, nd.rod > 0);
+		const double mps = ox9Wf(W, dfp);
+		if (dx * dx + dy * dy <= (2.5 * 4. / OX9_PI_D) * (omega + mps + 2. * sqrt(omega * mps)))
+			return false;
+	}
+	double tomega;
+	if (!ox9SDsize(W, &tomega, nd.vray, vsrc, OX9_SDqueryMin))
+		return false;
+	double sf = params.specjitter * nd.rweight;
+	int nsamp;
+	if (tomega <= 0)
+		nsamp = 1;
+	else if (25. * tomega <= omega)
+		nsamp = (int)(100. * sf + .5);
+	else
+		nsamp = (int)(4. * sf * omega / tomega + .5);
+	nsamp += !nsamp;
+	sf = sqrt(omega);
+	const double tsr = sqrt(tomega);
+	double wtot = 0;
+	for (int i = nsamp; i--; ) {
+		double vsmp[3] = { vsrc[0], vsrc[1], vsrc[2] }, vjit[3];
+		if (nsamp > 1) {
+			double sd[2];
+			ox9SDmultiSamp2(sd, (i + rng.uniform()) / (double)nsamp, rng);
+			vsmp[0] += (sd[0] - .5) * sf;
+			vsmp[1] += (sd[1] - .5) * sf;
+			ox9Normalize3(vsmp);
+		}
+		ox9BsdfJitter(vjit, nd, tsr, rng);
+		sv = ox9SDeval(W, vjit, vsmp);
+		if (sv.Y - diffY <= OX9_FTINY)
+			continue;	/* no specular part */
+		double tomega2;
+		if (!ox9SDsize(W, &tomega2, vjit, vsmp, OX9_SDqueryMin))
+			return false;
+		if (tomega2 < .12 * tomega)
+			continue;	/* not safe to include */
+		float3 csmp = ox9SDrgb(W, sv);
+		if (sf < 2.5 * tsr) {	/* weight by Y for small sources */
+			csmp = csmp * (float)sv.Y;
+			wtot += sv.Y;
+		} else
+			wtot += 1.;
+		cval += csmp;
+	}
+	if (wtot <= OX9_FTINY)
+		return false;
+	cval = cval * (float)(1. / wtot);
+	if (diffY > OX9_FTINY)		/* subtract diffuse contribution */
+		cval = f3(fmaxf(cval.x - cdiff.x, 0.0f), fmaxf(cval.y - cdiff.y, 0.0f), fmaxf(cval.z - cdiff.z, 0.0f));
+	return true;
+}
+
+/* dir_bsdf(), dir_brdf() and dir_btdf() */
+static __device__ __noinline__ float3 ox9DirBsdf(const Ox9BsdfDat &np, const float3 &ldir, float omega, Ox9Rng &rng)
+{
+	float3 cval = f3(0.0f), ctmp;
+	const float ldot = dot(np.pnorm, ldir);
+	if (np.mode == OX9_BD_BSDF) {
+		if ((-OX9_FTINY <= ldot) & (ldot <= OX9_FTINY))
+			return cval;
+	} else if (np.mode == OX9_BD_BRDF) {
+		if (ldot <= OX9_FTINY)
+			return cval;
+	} else if (ldot >= -OX9_FTINY)
+		return cval;
+	if (ldot > 0 && bright(np.rdiff) > OX9_FTINY)		/* diffuse reflection */
+		cval += np.rdiff * (ldot * omega * (1.0f / OX9_PI));
+	if (ldot < 0 && bright(np.tdiff) > OX9_FTINY)		/* diffuse transmission */
+		cval += np.tdiff * (-ldot * omega * (1.0f / OX9_PI));
+	if (!ox9BsdfDirectSpecular(ctmp, ldir, omega, np, rng))
+		return cval;
+	if (ldot < 0)		/* pattern for specular transmission */
+		cval += ctmp * np.pcol * (-ldot * omega);
+	else
+		cval += ctmp * (ldot * omega);
+	return cval;
+}
+
 #define OX9_DIR_NONE	0
 #define OX9_DIR_NORMAL	1	/* dirnorm() */
 #define OX9_DIR_BRDF	2	/* dirbrdf() */
 #define OX9_DIR_ANISO	3	/* diraniso() */
+#define OX9_DIR_BSDF	4	/* dir_bsdf(), dir_brdf(), dir_btdf() */
 struct Ox9DirDat {
 	int kind;
 	union {
 		Ox9NormDat n;
 		Ox9BrdfDat b;
 		Ox9AnisoDat a;
+		Ox9BsdfDat d;
 	};
 };
 
 /* The coefficient of a source sample. */
-static __device__ float3 ox9DirCoef(const Ox9DirDat &d, const Ox9Ray &r, const Ox9Surf &s, const float3 &ldir, float dom)
+static __device__ float3 ox9DirCoef(const Ox9DirDat &d, const Ox9Ray &r, const Ox9Surf &s, const float3 &ldir, float dom,
+	Ox9Rng &rng)
 {
 	switch (d.kind) {
 	case OX9_DIR_NORMAL: return ox9DirNorm(d.n, r.dir, ldir, dom);
 	case OX9_DIR_BRDF: return ox9DirBrdf(d.b, r, s, ldir, dom);
 	case OX9_DIR_ANISO: return ox9DirAniso(d.a, r, ldir, dom);
+	case OX9_DIR_BSDF: return ox9DirBsdf(d.d, ldir, dom, rng);
 	default: return f3(0.0f);
 	}
 }
@@ -1742,7 +1916,7 @@ static __device__ void ox9Direct(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf &s
 			float dom;
 			if (!ox9SourceSample(T, sn, part, np, s.rop, ldir, dom))
 				continue;
-			const float3 coef = ox9DirCoef(nd, r, s, ldir, dom);
+			const float3 coef = ox9DirCoef(nd, r, s, ldir, dom, T.rng);
 			if (intens(coef) <= 0.0f)
 				continue;
 			Ox9Ray sr;
@@ -2815,6 +2989,266 @@ static __forceinline__ __device__ float ox9MyLog(float x)
  * when self is set, this surface decides the medium r itself crossed, and r's
  * extinction over its path is applied here. (DISPERSE is not defined in the
  * CPU build either.) */
+/* ---- BSDF and aBSDF (m_bsdf.c) ---- */
+
+/* compute_through() */
+static __device__ __noinline__ void ox9BsdfThrough(Ox9BsdfDat &nd, Ox9Rng &rng)
+{
+	const unsigned int *W = params.words + nd.B;
+	const float dir2check[13][2] = { {0, 0}, {-0.8f, 0}, {0, 0.8f}, {0, -0.8f}, {0.8f, 0}, {-0.8f, 0.8f}, {-0.8f, -0.8f},
+		{0.8f, 0.8f}, {0.8f, -0.8f}, {-1.6f, 0}, {0, 1.6f}, {0, -1.6f}, {1.6f, 0} };
+	const double peak_over = 1.3 + .4 * rng.uniform();
+	const unsigned int dfp = ox9SDtdf(W, nd.rod > 0);
+	if (!dfp)
+		return;
+	if (bright(nd.pcol) <= OX9_FTINY)
+		return;
+	const double srchrad = sqrt((double)ox9Wf(W, dfp));
+	float3 vpeak = f3(0.0f), vsum = f3(0.0f);
+	double pdir[3] = { 0, 0, 0 };
+	for (int i = 0; i < 13; i++) {
+		double tdir[3] = { -nd.vray[0] + dir2check[i][0] * srchrad, -nd.vray[1] + dir2check[i][1] * srchrad, -nd.vray[2] };
+		ox9Normalize3(tdir);
+		const Ox9SDValue sv = ox9SDeval(W, tdir, nd.vray);
+		const float3 vcol = ox9SDrgb(W, sv);
+		vsum += vcol;
+		if (sv.Y > bright(vpeak)) {
+			vpeak = vcol;
+			pdir[0] = tdir[0]; pdir[1] = tdir[1]; pdir[2] = tdir[2];
+		}
+	}
+	if (pdir[2] == 0.0)
+		return;
+	double tomega;
+	if (!ox9SDsize(W, &tomega, pdir, nd.vray, OX9_SDqueryMin))
+		return;
+	if (tomega > 1.5 * ox9Wf(W, dfp))
+		return;		/* not really a peak? */
+	if ((bright(vpeak) - ox9Wf(W, OX9_BSDF_TL + 3) * (1. / OX9_PI_D)) * tomega <= .001)
+		return;		/* < 0.1% transmission */
+	vsum = vsum - vpeak;
+	if (peak_over * bright(vsum) >= 12 * bright(vpeak))
+		return;		/* not peaky enough */
+	nd.cthru = vpeak * (float)tomega * nd.pcol;
+}
+
+/* sample_sdcomp() */
+static __device__ __noinline__ void ox9BsdfSampComp(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf &s, const Ox9BsdfDat &nd,
+	unsigned int comp, bool xmit)
+{
+	const unsigned int *W = params.words + nd.B;
+	const bool hasthru = xmit && !(r.crtype & (OX9_SPECULAR | OX9_AMBIENT)) && bright(nd.cthru) > OX9_FTINY;
+	int nstarget = 1;
+	if (params.specjitter > 1.5f) {
+		nstarget = (int)(params.specjitter * r.weight + .5f);
+		nstarget += !nstarget;
+	}
+	for (int n = 0; n < nstarget; n++) {
+		double xrand;
+		if (nstarget == 1) {
+			xrand = T.rng.uniform();
+			if (params.specjitter < 1.f)
+				xrand = .5 + params.specjitter * (xrand - .5);
+		} else
+			xrand = (n + T.rng.uniform()) / (double)nstarget;
+		double vsmp[3], vinc[3];
+		ox9BsdfJitter(vsmp, nd, nd.sr_vpsa[0], T.rng);
+		vinc[0] = vsmp[0]; vinc[1] = vsmp[1]; vinc[2] = vsmp[2];
+		Ox9SDValue bsv = ox9SDsampComp(W, comp, vsmp, xrand, T.rng);
+		if (bsv.Y <= OX9_FTINY) {
+			if ((vsmp[0] == 0.0) & (vsmp[1] == 0.0) & (vsmp[2] == 0.0))
+				break;		/* zero component */
+			continue;		/* a sample of weight 0 */
+		}
+		if (hasthru) {		/* exclude the view sample */
+			const double dx = vinc[0] + vsmp[0], dy = vinc[1] + vsmp[1];
+			if (dx * dx + dy * dy <= nd.sr_vpsa[0] * nd.sr_vpsa[0])
+				continue;
+		}
+		double wdir[3];
+		if (!ox9MapF(wdir, nd.fromloc, vsmp))
+			break;
+		if (nstarget > 1) {
+			bsv.Y /= (double)nstarget;
+			bsv.xyz = bsv.xyz * (1.0f / nstarget);
+		}
+		float3 rcoef = ox9SDrgb(W, bsv);
+		if (xmit)
+			rcoef = rcoef * nd.pcol;
+		Ox9Ray c;
+		if (!ox9Spawn(T, r, s, OX9_SPECULAR, &rcoef, c)) {
+			if (!n & (nstarget > 1)) {	/* fewer, stronger samples */
+				const float rw = r.weight * fminf(intens(rcoef), 1.0f);
+				const int was = nstarget;
+				nstarget = (int)(nstarget * rw / params.minweight);
+				if (was == nstarget)
+					break;
+				n = -1;
+			}
+			continue;
+		}
+		c.dir = f3((float)wdir[0], (float)wdir[1], (float)wdir[2]);
+		if (xmit && nd.thick != 0.0f)	/* offset origin */
+			c.org = c.org - s.ron * nd.thick;
+		ox9Push(T, c);
+	}
+}
+
+/* sample_sdf(): unsampled (below -st) part in unsc */
+static __device__ __noinline__ void ox9BsdfSampDF(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf &s, Ox9BsdfDat &nd, int sflags, float3 &unsc)
+{
+	const unsigned int *W = params.words + nd.B;
+	bool hasthru = sflags == OX9_SDsampSpT && !(r.crtype & (OX9_SPECULAR | OX9_AMBIENT)) && bright(nd.cthru) > OX9_FTINY;
+	unsigned int dfp;
+	if (sflags == OX9_SDsampSpT)
+		dfp = ox9SDtdf(W, nd.rod > 0);
+	else
+		dfp = W[nd.rod > 0 ? OX9_BSDF_RF : OX9_BSDF_RB];
+	unsc = f3(0.0f);
+	if (!dfp)
+		return;
+	double b = 0;
+	if (hasthru) {		/* separate view sample */
+		Ox9Ray c;
+		if (ox9Spawn(T, r, s, OX9_TRANS, &nd.cthru, c)) {
+			c.dir = r.dir;
+			ox9Push(T, c);
+			b = bright(nd.cthru);
+		}
+	}
+	if (ox9Wf(W, dfp + 1) - b <= OX9_FTINY)
+		b = 0;
+	else {
+		double vjit[3];
+		ox9BsdfJitter(vjit, nd, nd.sr_vpsa[1], T.rng);
+		b = ox9SDdirectHemi(W, vjit, sflags) - b;
+		if (b < 0) b = 0;
+	}
+	if (b <= params.specthresh + OX9_FTINY) {	/* below the sampling threshold */
+		if (b > OX9_FTINY)
+			unsc = sflags == OX9_SDsampSpT ? nd.pcol * (float)b : f3((float)b);
+		return;
+	}
+	for (int n = (int)W[dfp + 2]; n--; )
+		ox9BsdfSampComp(T, r, s, nd, W[dfp + 3 + n], sflags == OX9_SDsampSpT);
+}
+
+template <bool SHADOW>
+static __device__ void ox9ShadeBsdf(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m, Ox9DirDat &dd)
+{
+	const bool hasthick = m.type == OX9_MAT_BSDF;
+	const bool hitfront = s.rod > 0.0f;
+	double fv[4];
+	if (ox9EvalFunc(m.func, r, s, fv) != OX9_CALC_OK)
+		return;
+	const Ox9Function &f = params.functions[m.func];
+	const Ox9Instance &x = params.instances[s.inst];
+	Ox9BsdfDat nd;
+	nd.thick = hasthick ? (float)fv[0] : 0.0f;
+	if ((-OX9_FTINY <= nd.thick) & (nd.thick <= OX9_FTINY))
+		nd.thick = 0.0f;
+	if (!hitfront & !params.backvis) {	/* backface visibility */
+		ox9RayTrans(T, r, s);
+		return;
+	}
+	if (nd.thick != 0.0f && ((r.crtype & OX9_SHADOW) || !(r.crtype & (OX9_SPECULAR | OX9_AMBIENT)) ||
+			((nd.thick > 0.0f) ^ hitfront))) {
+		ox9RayTrans(T, r, s);		/* hide our proxy */
+		return;
+	}
+	if (hasthick && (r.crtype & OX9_SHADOW))
+		return;
+	nd.B = (unsigned int)m.data;
+	const unsigned int *W = params.words + nd.B;
+	if ((r.crtype & OX9_SHADOW) && !W[OX9_BSDF_TF] && !W[OX9_BSDF_TB])
+		return;
+	/* diffuse values, plus the real arguments (zero where not given) */
+	nd.rdiff = ox9SDrgb(W, ox9SDLamb(W, hitfront ? OX9_BSDF_RLF : OX9_BSDF_RLB)) +
+		(hitfront ? f3(m.arg[0], m.arg[1], m.arg[2]) : f3(m.arg[3], m.arg[4], m.arg[5]));
+	nd.tdiff = ox9SDrgb(W, ox9SDLamb(W, OX9_BSDF_TL)) + f3(m.arg[6], m.arg[7], m.arg[8]);
+	nd.pcol = s.pcol;
+	nd.rdiff = nd.rdiff * s.pcol;
+	nd.tdiff = nd.tdiff * s.pcol;
+	nd.rweight = r.weight;
+	nd.rod = s.rod;
+	double up[3], w[3];			/* the up vector, in world coordinates */
+	for (int j = 0; j < 3; j++)
+		up[j] = fv[hasthick + j];
+	for (int j = 0; j < 3; j++)	/* multv3(upvec, upvec, mf->fxp->xfm) */
+		w[j] = up[0] * f.fxf[j] + up[1] * f.fxf[3 + j] + up[2] * f.fxf[6 + j];
+	nd.thick *= f.fsca;
+	if (x.has_xf) {
+		for (int j = 0; j < 3; j++)
+			up[j] = w[0] * x.fxf[j] + w[1] * x.fxf[3 + j] + w[2] * x.fxf[6 + j];
+		for (int j = 0; j < 3; j++)
+			w[j] = up[j];
+		nd.thick *= x.fsca;
+	}
+	ox9RayNormal(nd.pnorm, s, r.dir);
+	double tl[3][3];
+	const double pn[3] = { nd.pnorm.x, nd.pnorm.y, nd.pnorm.z };
+	const double mr[3] = { -r.dir.x, -r.dir.y, -r.dir.z };
+	if (!ox9SDcompXform(tl, pn, w) || !ox9SDmapDir(nd.vray, tl, mr))
+		return;		/* "Illegal orientation vector" */
+	for (int i = 0; i < 3; i++)
+		for (int j = 0; j < 3; j++)
+			nd.toloc[i][j] = (float)tl[i][j];
+	nd.cthru = f3(0.0f);
+	if (m.type == OX9_MAT_ABSDF) {
+		ox9BsdfThrough(nd, T.rng);
+		if (r.crtype & OX9_SHADOW) {	/* pass the shadow ray, scaled */
+			Ox9Ray c;
+			if (ox9Spawn(T, r, s, OX9_TRANS, &nd.cthru, c)) {
+				c.dir = r.dir;
+				ox9Push(T, c);
+			}
+			return;
+		}
+	}
+	if constexpr (!SHADOW) {
+		double fl[3][3];
+		if (!ox9SDinvXform(fl, tl) || !ox9SDsize(W, nd.sr_vpsa, nd.vray, NULL, OX9_SDqueryMin + OX9_SDqueryMax))
+			return;
+		for (int i = 0; i < 3; i++)
+			for (int j = 0; j < 3; j++)
+				nd.fromloc[i][j] = (float)fl[i][j];
+		nd.sr_vpsa[0] = sqrt(nd.sr_vpsa[0]);
+		nd.sr_vpsa[1] = sqrt(nd.sr_vpsa[1]);
+		if (!hitfront)			/* perturb normal towards hit */
+			nd.pnorm = -nd.pnorm;
+		ox9BsdfSampDF(T, r, s, nd, OX9_SDsampSpR, nd.runsamp);
+		ox9BsdfSampDF(T, r, s, nd, OX9_SDsampSpT, nd.tunsamp);
+		float3 ctmp = nd.rdiff + nd.runsamp;
+		if (bright(ctmp) > OX9_FTINY) {		/* ambient from reflection */
+			Ox9Surf a = s;
+			if (!hitfront)
+				ox9Flip(a);
+			ox9Ambient(T, r, a, ctmp, nd.pnorm);
+		}
+		ctmp = nd.tdiff + nd.tunsamp;
+		if (bright(ctmp) > OX9_FTINY) {		/* ambient from the other side */
+			Ox9Surf a = s;
+			if (hitfront)
+				ox9Flip(a);
+			if (nd.thick != 0.0f)			/* proxy with offset */
+				a.rop = a.rop + a.ron * nd.thick;
+			ox9Ambient(T, r, a, ctmp, -nd.pnorm);
+		}
+		nd.passes = 1;			/* direct component */
+		if ((bright(nd.tdiff) <= OX9_FTINY) & !W[OX9_BSDF_TF] & !W[OX9_BSDF_TB])
+			nd.mode = OX9_BD_BRDF;
+		else if (nd.thick == 0.0f)
+			nd.mode = OX9_BD_BSDF;
+		else {
+			nd.mode = OX9_BD_BRDF;		/* reflection, then transmission from beneath */
+			nd.passes = 2;
+			nd.offset = s.ron * -nd.thick;
+		}
+		dd.kind = OX9_DIR_BSDF;
+		dd.d = nd;
+	}
+}
+
 static __device__ void ox9ShadeDielectric(Ox9Tracer &T, Ox9Ray r, Ox9Surf &s, const Ox9Material &m, bool self)
 {
 	int hastexture = ox9HasTexture(s) ? 1 : 0;
@@ -2995,6 +3429,10 @@ static __device__ void ox9Shade(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, int m
 			case OX9_MAT_BRTDF:
 				ox9ShadeBrtdf<SHADOW>(T, rr, w, *m, dd);
 				break;
+			case OX9_MAT_BSDF:
+			case OX9_MAT_ABSDF:
+				ox9ShadeBsdf<SHADOW>(T, rr, w, *m, dd);
+				break;
 			case OX9_MAT_DIELECTRIC:
 			case OX9_MAT_INTERFACE:
 				ox9ShadeDielectric(T, rr, w, *m, self && depth == 0);
@@ -3033,8 +3471,15 @@ static __device__ void ox9Shade(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, int m
 				break;
 			}
 			if constexpr (!SHADOW) {
-				if (dd.kind != OX9_DIR_NONE)
-					ox9Direct(T, rr, w, dd);	/* the only call site */
+				const int passes = dd.kind == OX9_DIR_BSDF ? dd.d.passes : dd.kind != OX9_DIR_NONE;
+				for (int pass = 0; pass < passes; pass++) {
+					Ox9Surf ws = w;
+					if (pass) {		/* BSDF with a thickness: dir_btdf() from beneath */
+						ws.rop = w.rop + dd.d.offset;
+						dd.d.mode = OX9_BD_BTDF;
+					}
+					ox9Direct(T, rr, ws, dd);	/* the only call site */
+				}
 			}
 			if (material < 0)
 				break;
@@ -3337,7 +3782,6 @@ static __device__ bool ox9AmbSampleRay(Ox9Tracer &T, unsigned int rec, unsigned 
 	return true;
 }
 
-#define OX9_PI_D	3.14159265358979323846
 
 struct Ox9D3 { double x, y, z; };
 static __forceinline__ __device__ Ox9D3 dv(float3 a) { return { a.x, a.y, a.z }; }

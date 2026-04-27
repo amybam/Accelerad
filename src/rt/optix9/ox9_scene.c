@@ -42,6 +42,8 @@
 #include "ox9_calc.h"
 #include "data.h"
 #include "font.h"
+#include "bsdf.h"
+#include "ox9_bsdf.h"
 
 #include <optix_stubs.h>
 
@@ -386,6 +388,22 @@ static void putFloat(Ox9SceneBuild *b, int off, double v)
 #define txsndx(m)	((m)->otype == PAT_BTEXT ? 11 : (m)->otype == PAT_CTEXT ? 15 : 9)
 
 /* The text of pattern or mixture tm, as gettext() in text.c makes it. */
+/* A BSDF (ox9_bsdf.c), once per loaded file */
+static int addBsdf(Ox9SceneBuild *b, SDData *sd)
+{
+	size_t n;
+	unsigned int *w;
+	int off;
+	if ((off = findWords(b, sd)) >= 0)
+		return off;
+	w = ox9BsdfBlock(sd, &n);
+	off = addWords(b, n);
+	memcpy(wordAt(b, off), w, n * sizeof(unsigned int));
+	free(w);
+	keepWords(b, sd, off);
+	return off;
+}
+
 static int addText(Ox9SceneBuild *b, OBJREC *tm)
 {
 #define  R	(tm->oargs.farg+3)
@@ -393,7 +411,7 @@ static int addText(Ox9SceneBuild *b, OBJREC *tm)
 	FVECT DxR, right, down;
 	double d, scale;
 	char linbuf[512], *s, **lines = NULL;
-	int nlines = 0, i, j, off, spacing, font;
+	int nlines = 0, i, j, off, spacing;
 	FONT *f;
 	int off_font;
 
@@ -767,7 +785,7 @@ static int getMaterial(Ox9SceneBuild *b, OBJREC *m)
 	x.data = -1;
 	x.alt = x.alt2 = -1;
 	x.mods = -1;
-	if (istransp(m->otype))
+	if (istransp(m->otype) || isBSDFproxy(m))
 		x.flags |= OX9_MF_TRANSP;
 	nf = m->oargs.nfargs;
 	switch (m->otype) {
@@ -862,6 +880,19 @@ static int getMaterial(Ox9SceneBuild *b, OBJREC *m)
 					x.func2 |= (int)clipBit(b, mod);
 		}
 		nf = 0;
+		break;
+	case MAT_BSDF:		/* m_bsdf(): func the thickness (BSDF only) and up vector, data the BSDF */
+	case MAT_ABSDF:
+		{
+			const int hasthick = (m->otype == MAT_BSDF);
+			if ((m->oargs.nsargs < hasthick + 5) | (nf > 9) | (nf % 3))
+				objerror(m, USER, "bad # arguments");
+			x.func = calcFunction(b, m, hasthick ? getfunc(m, 5, 0x1d, 1) : getfunc(m, 4, 0xe, 1),
+				3 + hasthick, 0, NULL, 0, 0, 1);
+			x.data = addBsdf(b, loadBSDF(m->oargs.sarg[hasthick]));
+		}
+		if (x.func < 0)
+			x.flags |= OX9_MF_UNHANDLED;
 		break;
 	case MAT_PLASTIC2:	/* m_aniso(): func is the orientation vector */
 	case MAT_METAL2:

@@ -20,6 +20,7 @@ OptiX SDK 9.0 and CUDA 13.2), which current drivers support.
 | P7 | Performance, packaging | **done** |
 | P8 | Meshes, instances, `.cal` patterns and textures, `*func` and anisotropic materials, dielectric, antimatter, rtrace first-hit outputs | **done** |
 | P9 | Data arrays, pictures and text (`*data`, `*pict`, `*text`), `plasdata`/`metdata`/`transdata`, ambient files (`-af`) | **done** |
+| P10 | `BSDF` and `aBSDF` materials (Klems matrices and tensor trees) | **done** |
 
 `rtrace -g+` computes direct lighting (`-ab 0`) on the GPU and matches `-g-`
 to about 1e-6 relative. With
@@ -177,9 +178,39 @@ Data, pictures and text (P9):
   every record it makes in Radiance's format, so CPU and GPU runs can share
   a file. Records that other processes add during a run are not picked up.
 
+BSDF materials (P10):
+
+- `BSDF` and `aBSDF` (`m_bsdf()`): the host loads each XML file with
+  Radiance's own `loadBSDF()` (libbsdf) and uploads it once, packed by
+  `ox9_bsdf.c`; the device runs libbsdf's queries (`SDevalBSDF()`,
+  `SDsizeBSDF()`, `SDdirectHemi()`, `SDsampComponent()`, the Hilbert curve
+  and disk mappings) and `m_bsdf()` itself: the through component of
+  `aBSDF`, thickness proxies (front/back pairs, primary and shadow rays
+  passing through), the extra diffuse arguments, patterns, the up vector
+  and thickness expressions (with their transforms and instances), the
+  direct component (`dir_bsdf()`, `dir_brdf()`, `dir_btdf()` from beneath a
+  proxy) and ambient on both sides.
+- Klems matrices (any of the full, half and quarter bases or a custom one)
+  keep every cumulative distribution libbsdf could make for them, forward
+  and reversed, so their sampling is the CPU's.
+- Tensor trees (isotropic and anisotropic) are looked up as on the CPU;
+  their sampling distributions, which libbsdf makes on demand for each
+  incident direction, are made by libbsdf at a grid of incident directions
+  (16 x 16 per side for anisotropic trees, 32 incidence angles for
+  isotropic ones). A sample drawn from the nearest grid direction's
+  distribution is weighted by the ratio of the BSDF at the actual and the
+  grid direction, which keeps the result unbiased; where the two directions
+  fall in the same tree cell the weight is 1 and the sample is the CPU's.
+- Colors (CIE Y, u', v' trees and Klems chromaticities) are mixed in XYZ
+  and converted with `cie_rgb()` as libbsdf and `m_bsdf.c` do.
+- The `-i` switch and the ambient light-leak test pass through thick
+  proxies (`isBSDFproxy()`), as on the CPU.
+- Specular samples use the GPU's random numbers where the CPU uses its
+  `urand(ilhash(...))` sequence (the same distribution, not the same
+  directions).
+
 Not handled (rtrace warns "no GPU support for ..." and the object or
-modifier contributes nothing): `BSDF`, `aBSDF`, `ashik2`, `mist`, `prism1`
-and `prism2`. A global medium (`-me`, `-ma`) is ignored with a
+modifier contributes nothing): `ashik2`, `mist`, `prism1` and `prism2`. A global medium (`-me`, `-ma`) is ignored with a
 warning. Ambient records are made in launches of their own, so their rays
 start outside any medium or clip set (only scenes with dielectric media or
 antimatter at ambient sample points are affected). Random sampling (rough
@@ -218,10 +249,13 @@ With the irradiance cache it also reports the records made per level, the
 rounds, and the time spent in each kind of cache launch.
 
 The first run after a new build or a driver update compiles the device
-programs for the GPU, which takes about 30 s ("GPU programs" in the timing
-line); OptiX keeps the result in its disk cache
-(`%LOCALAPPDATA%\NVIDIA\OptixCache`), so later runs take 0.03 s. Benchmarks
-should report this cold run separately.
+programs for the GPU ("GPU programs" in the timing line); OptiX keeps the
+result in its disk cache (`%LOCALAPPDATA%\NVIDIA\OptixCache`), so later
+runs take 0.03 s. That cold compile has grown with the device code: about
+30 s when this note was first written, about 3 minutes after P9 and about 4.5 minutes after P10 (RTX
+5070, driver 610.88; one CPU core busy meanwhile). Benchmarks should report
+the cold run separately, and a release should warm the cache once after
+installation.
 
 ## Packaging
 

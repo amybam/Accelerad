@@ -141,7 +141,7 @@ if(ACCELERAD_GPU STREQUAL "OPTIX9")
   set(ACCELERAD_CUDA_ARCH "sm_75" CACHE STRING "Lowest GPU architecture to support (OptiX-IR target).")
 
   set(OX9_DIR "${CMAKE_CURRENT_SOURCE_DIR}/optix9")
-  set(OX9_DEVICE_HEADERS "${OX9_DIR}/ox9_params.h" "${OX9_DIR}/ox9_device.h" "${OX9_DIR}/ox9_radiance.cuh")
+  set(OX9_DEVICE_HEADERS "${OX9_DIR}/ox9_params.h" "${OX9_DIR}/ox9_device.h" "${OX9_DIR}/ox9_radiance.cuh" "${OX9_DIR}/ox9_bsdf.cuh")
   set(OX9_DEVICE_SOURCES
     ox9_rtrace.cu
   )
@@ -164,7 +164,7 @@ if(ACCELERAD_GPU STREQUAL "OPTIX9")
 
   set(ACCELERAD_LIBRARY accelerad)
   add_library(${ACCELERAD_LIBRARY} optix9/ox9_context.c optix9/ox9_scene.c optix9/ox9_ambient.c optix9/ox9_util.c
-    optix9/ox9_calc.c optix9/ox9.h optix9/ox9_params.h optix9/ox9_scene.h optix9/ox9_calc.h)
+    optix9/ox9_calc.c optix9/ox9_bsdf.c optix9/ox9.h optix9/ox9_params.h optix9/ox9_scene.h optix9/ox9_calc.h optix9/ox9_bsdf.h)
   target_include_directories(${ACCELERAD_LIBRARY} PUBLIC "${OptiX9_INCLUDE}" "${OX9_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
   target_link_libraries(${ACCELERAD_LIBRARY} PUBLIC CUDA::cudart_static)
   if(MSVC)

@@ -107,7 +107,7 @@ typedef struct {
  * light, illum, glow and spot keep r g b (and glow radius or spot angle) in
  * arg[0..3]; spot also has its aim (unit) in arg[4..6], solid angle in
  * arg[7] and focal length in arg[8]. */
-#define OX9_MF_TRANSP	1	/* istransp(): ignored by the -i irradiance hack */
+#define OX9_MF_TRANSP	1	/* istransp() or isBSDFproxy(): ignored by the -i irradiance hack */
 #define OX9_MF_UNHANDLED	2	/* no GPU support: treated as black */
 #define OX9_MF_BRTDIR	4	/* BRTDfunc whose red BRTD is not "0": direct() always */
 
@@ -169,6 +169,75 @@ typedef struct {
 		int p;			/* irregular points: first in params.words; -1 for evenly spaced */
 	} dim[OX9_MAXDDIM];
 } Ox9Data;
+
+/* A BSDF (libbsdf data, packed by ox9_bsdf.c) in params.words. Offsets in
+ * it are relative to its first word; 0 means none.
+ * Header: magic, rLambFront, rLambBack, tLamb (each XYZ then Y, floats),
+ *   the offsets of the rf, rb, tf and tb distributions, and cie_rgb()'s
+ *   XYZ to RGB matrix (9 floats).
+ * Distribution: minProjSA, maxHemi (floats), ncomp, component offsets.
+ * Component: type (OX9_COMP_*), its data, nch, then nch XYZ-per-Y triples.
+ * Klems matrix: OX9_KLEMS_* fields; values [out][in][channel]; per input
+ *   index a cumulative distribution of nout+1 unsigned and its total, and
+ *   per output index the reversed ones (ninc+1 and a total).
+ * Basis: nangles, nlat, then nlat+1 (tmin, nphis) pairs.
+ * Tensor tree: OX9_TREE_* fields. A node: ndim | log2GR << 8 (log2GR 0xff
+ *   for a branch), then 2^ndim child offsets or the grid of float values.
+ *   A grid (front or back incident side): per cell, the offset of the
+ *   distribution libbsdf makes for that incident direction, and the
+ *   direction (3 floats). A distribution: OX9_TCD_* fields, then calen+1
+ *   (Hilbert index, cumulative value) pairs. */
+#define OX9_BSDF_MAGIC		0
+#define OX9_BSDF_MAGICV		0x42534446u
+#define OX9_BSDF_RLF		1
+#define OX9_BSDF_RLB		5
+#define OX9_BSDF_TL			9
+#define OX9_BSDF_RF			13
+#define OX9_BSDF_RB			14
+#define OX9_BSDF_TF			15
+#define OX9_BSDF_TB			16
+#define OX9_BSDF_XYZ2RGB	17
+#define OX9_BSDF_SIZE		26
+#define OX9_COMP_TYPE		0
+#define OX9_COMP_DATA		1
+#define OX9_COMP_NCH		2
+#define OX9_COMP_XYZ		3
+#define OX9_COMP_SIZE		12
+#define OX9_COMP_KLEMS		1
+#define OX9_COMP_TREE		2
+#define OX9_KLEMS_NINC		0
+#define OX9_KLEMS_NOUT		1
+#define OX9_KLEMS_IKIND		2
+#define OX9_KLEMS_OKIND		3
+#define OX9_KLEMS_IBASIS	4
+#define OX9_KLEMS_OBASIS	5
+#define OX9_KLEMS_VALUES	6
+#define OX9_KLEMS_CDF		7
+#define OX9_KLEMS_CTOT		8
+#define OX9_KLEMS_RCDF		9
+#define OX9_KLEMS_RCTOT		10
+#define OX9_KLEMS_SIZE		11
+#define OX9_KLEMS_FO		0	/* fo_getvec(), fo_getndx() */
+#define OX9_KLEMS_FI		1
+#define OX9_KLEMS_BO		2
+#define OX9_KLEMS_BI		3
+#define OX9_TREE_SIDEF		0
+#define OX9_TREE_NDIM		1
+#define OX9_TREE_Y			2
+#define OX9_TREE_U			3
+#define OX9_TREE_V			4
+#define OX9_TREE_GRIDF		5
+#define OX9_TREE_GRIDB		6
+#define OX9_TREE_SIZE		7
+#define OX9_TCD_TOTAL		0
+#define OX9_TCD_CALEN		1
+#define OX9_TCD_SIDEF		2
+#define OX9_TCD_ISO			3
+#define OX9_TCD_PSAMIN		4
+#define OX9_TCD_PSAMAX		5
+#define OX9_TCD_SIZE		6
+#define OX9_BSDF_GRID3		32	/* incident grid of an isotropic (3D) tree */
+#define OX9_BSDF_GRID4		16	/* per axis, of an anisotropic (4D) tree */
 
 /* A text pattern (text.c) in params.words, all 32-bit words:
  *   float anchor[3], right[3], down[3], scale (the x scale of intext()),
