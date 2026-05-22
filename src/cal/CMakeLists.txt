@@ -40,6 +40,9 @@ install(TARGETS
 )
 
 file(GLOB_RECURSE cal_files "cal/*.*")
+# src/util installs the newer disk2square.cal (with rfluxmtx's scbin); both
+# copies can have the same timestamp, which file(COPY) would not overwrite
+list(FILTER cal_files EXCLUDE REGEX "/disk2square\\.cal$")
 file(COPY ${cal_files}
   DESTINATION "${CMAKE_BINARY_DIR}/lib"
 )

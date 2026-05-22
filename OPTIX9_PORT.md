@@ -209,6 +209,20 @@ BSDF materials (P10):
   `urand(ilhash(...))` sequence (the same distribution, not the same
   directions).
 
+genBSDF with the GPU (checked after P10 on a louvre device, `-c 1000`,
+both sides): Klems matrices agree with the CPU's to 0.03% per incident
+patch (8 s for the whole run against 6 minutes on the CPU), and tensor trees
+(`-t3`) to within the sampling noise. Two things had to be fixed for it:
+
+- Rays that do not leave a surface (rtrace and rcontrib input, camera rays)
+  now hit anything beyond FTINY, as on the CPU. They used to start
+  1e-4 x max(1, |origin|) out like rays spawned from a surface, so
+  rfluxmtx senders, which genBSDF puts 1e-5 above the device, missed the
+  device's top faces (13% of its reflection).
+- The build installed an old `disk2square.cal` without `scbin`, so
+  rfluxmtx's Shirley-Chiu bins (`h=sc`, genBSDF `-t3`/`-t4`) failed on the
+  CPU and the GPU; `src/cal` no longer installs it over `src/util`'s copy.
+
 Not handled (rtrace warns "no GPU support for ..." and the object or
 modifier contributes nothing): `ashik2`, `mist`, `prism1` and `prism2`. A global medium (`-me`, `-ma`) is ignored with a
 warning. Ambient records are made in launches of their own, so their rays
@@ -271,7 +285,7 @@ cmake --install build --config Release --component accelerad --prefix C:\Acceler
 |---|---|
 | `bin/accelerad_rtrace.exe`, `accelerad_rpict.exe`, `accelerad_rcontrib.exe` | the GPU tools (`-g-` runs Radiance's CPU code) |
 | `bin/accelerad_rfluxmtx.exe` | rfluxmtx that runs `accelerad_rcontrib` when that is on the `PATH`, else `rcontrib` |
-| `bin/accelerad_genBSDF.pl` | genBSDF that runs `accelerad_rfluxmtx` (needs Perl with File::Which) |
+| `bin/accelerad_genBSDF.pl` | genBSDF that runs `accelerad_rfluxmtx` (needs Perl with File::Which; without it genBSDF calls plain `rfluxmtx`) |
 | `lib/` | `ox9_rtrace.optixir` and Radiance's `.cal`, `.fmt` and data files |
 | `License.txt`, `OPTIX9_PORT.md` | |
 

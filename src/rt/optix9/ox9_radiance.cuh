@@ -249,13 +249,17 @@ static __forceinline__ __device__ int ox9ChainChild(int parent) { return parent;
 
 /* ---- Tracing ---- */
 
-static __forceinline__ __device__ bool ox9TraceClosest(const float3 &org, const float3 &dir, float tmax, Ox9Hit &hit)
+/* root: a ray that does not leave a surface (rtrace and rcontrib input, a
+ * camera ray), which hits anything beyond FTINY as on the CPU; rays that
+ * leave a surface start a little way out to avoid hitting it again. */
+static __forceinline__ __device__ bool ox9TraceClosest(const float3 &org, const float3 &dir, float tmax, Ox9Hit &hit,
+	bool root = false)
 {
 	hit.obj = -1;
 	hit.t = tmax;
 	if (!params.top)
 		return false;
-	const float tmin = ox9RayStart(org);
+	const float tmin = root ? OX9_FTINY : ox9RayStart(org);
 	if (!(tmax > tmin) | !(fabsf(dir.x) + fabsf(dir.y) + fabsf(dir.z) > 0.0f))
 		return false;	/* empty interval or no direction: OptiX needs neither */
 	unsigned int p0, p1;
@@ -3559,7 +3563,8 @@ static __device__ void ox9Evaluate(Ox9Tracer &T, const Ox9Ray &r)
 	} else {
 		Ox9Hit hit;
 		const bool limited = r.rmax > OX9_FTINY;
-		if (ox9TraceClosest(r.org, r.dir, limited ? r.rmax : OX9_RAY_END, hit)) {
+		const bool root = (r.crtype == OX9_PRIMARY) & (r.dist == 0.0f) & (r.kind == OX9_RAY);
+		if (ox9TraceClosest(r.org, r.dir, limited ? r.rmax : OX9_RAY_END, hit, root)) {
 			s.rot = hit.t;
 			s.rop = r.org + r.dir * hit.t;
 			s.ron = hit.n;
