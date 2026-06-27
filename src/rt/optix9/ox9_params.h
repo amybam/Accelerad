@@ -129,6 +129,7 @@ typedef struct {
 /* A mixfunc whose foreground or background is a material: shade with both,
  * weighted by its coefficient (raymixture()). Not a Radiance type number. */
 #define OX9_MAT_MIX		1000
+#define OX9_MAT_SCATTER	1001	/* srcscatter() of a ray (params.scatter_mat, no Radiance object) */
 
 /* Patterns and textures applied before a material shades (raytexture()),
  * a linked list in params.mods. */
@@ -295,6 +296,8 @@ typedef struct {
 	float3 spot_aim;
 	int robj;			/* Radiance object number of the source surface (source[].so) */
 	int cmod;			/* rcontrib: tracked modifier of a distant source, -1 if none */
+	unsigned int mist;	/* bits of the mists whose source lists name it */
+	int pn;				/* virtual source: projection number (sa.sv.pn, prism2) */
 } Ox9Source;
 
 /* ---- rcontrib ----
@@ -355,6 +358,9 @@ enum {
 #define OX9_CHAN_CRP	32
 #define OX9_CHAN_CGP	33
 #define OX9_CHAN_CBP	34
+#define OX9_CHAN_DXA	35	/* m_direct(): DxA, DyA, DzA, the direction to the next source */
+#define OX9_CHAN_DYA	36
+#define OX9_CHAN_DZA	37
 
 #define OX9_CALC_VARS	128	/* variables one program may cache */
 #define OX9_CALC_OUT	9	/* values one program may return */
@@ -409,12 +415,16 @@ typedef struct {
 	float d;			/* reciprocal distance */
 	float3 p;			/* first intersection (clamped for misses) */
 	int ok;				/* the sample ray was spawned */
+	int nss;			/* -as: more samples to take in this division (ambsupersamp()) */
+	float e;			/* -as: its estimated variance (getambdiffs()) */
 } Ox9AmbSample;
 
 #define OX9_AMB_RAYS	0	/* trace params.rays */
 #define OX9_AMB_SAMPLE	1	/* trace hemisphere samples of params.amb_todo */
 #define OX9_AMB_REDUCE	2	/* make records from the row sums and samples */
 #define OX9_AMB_ROWS	3	/* sum each row of the samples (one thread per row) */
+#define OX9_AMB_SSPLAN	4	/* -as: where to take more samples (one thread per record) */
+#define OX9_AMB_SSAMPLE	5	/* -as: take them, averaged into the samples */
 
 /* Sums over one row of a record's sample grid: ambHessian() and
  * ambdirgrad() split by row so that a record's work spreads over amb_ns
@@ -457,6 +467,7 @@ typedef struct {
 	const Ox9Source *sources;
 	int source_count;
 	int lamb;					/* index of the Lambertian material for -i and -I */
+	int scatter_mat;			/* index of the OX9_MAT_SCATTER material */
 
 	/* Radiance settings */
 	float minweight;			/* -lw */
@@ -469,8 +480,14 @@ typedef struct {
 	float dstrsrc;				/* -dj */
 	float srcsizerat;			/* -ds */
 	float3 ambval;				/* -av, adjusted as ambient.c does without an ambient calculation */
+	float3 mist_amb;			/* -av as given: rayparticipate()'s ambient in-scattering */
+	float3 cext;				/* -me cextinction */
+	float3 albedo;				/* -ma salbedo */
+	float gecc;					/* -mg seccg */
+	float ssampdist;			/* -ms */
 	int ambounce;				/* -ab */
 	int ambdiv;					/* -ad */
+	int ambssamp;				/* -as */
 	unsigned int seed;			/* random sequence for this launch */
 	unsigned int max_rays;		/* rays traced per launch index before giving up */
 

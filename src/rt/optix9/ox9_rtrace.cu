@@ -21,6 +21,11 @@ extern "C" __global__ void __raygen__rtrace()
 			ox9AmbRowSums(idx.x, idx.y);
 		return;
 	}
+	if (params.amb_mode == OX9_AMB_SSPLAN) {	/* -as: where record idx.x takes more samples */
+		if (idx.x < params.amb_todo_count)
+			ox9AmbSuperPlan(idx.x);
+		return;
+	}
 	if (params.amb_mode == OX9_AMB_REDUCE) {	/* records from the row sums */
 		if (idx.x < params.amb_todo_count)
 			ox9AmbReduce(idx.x);
@@ -32,7 +37,19 @@ extern "C" __global__ void __raygen__rtrace()
 	Ox9RayData *ray = NULL;
 	Ox9AmbSample *sample = NULL;
 	unsigned int done = 0xffffffffu;	/* collect: bit index in params.amb_done */
-	if (params.amb_mode == OX9_AMB_SAMPLE) {	/* sample idx.x of record idx.y */
+	int reps = 0;		/* -as: more samples of this division, averaged into it */
+	if (params.amb_mode == OX9_AMB_SSAMPLE) {
+		if (idx.y >= params.amb_todo_count)
+			return;
+		const unsigned int ns2 = (unsigned int)(params.amb_ns * params.amb_ns);
+		if (idx.x >= ns2)
+			return;
+		sample = &params.amb_samples[(size_t)idx.y * ns2 + idx.x];
+		if ((reps = sample->nss) <= 0)
+			return;
+		T.rng.init(idx.y * ns2 + idx.x, params.seed ^ 0x5bd1e995u);	/* not the first sample's sequence */
+		T.index = idx.y * ns2 + idx.x;
+	} else if (params.amb_mode == OX9_AMB_SAMPLE) {	/* sample idx.x of record idx.y */
 		if (idx.y >= params.amb_todo_count)
 			return;
 		const unsigned int ns2 = (unsigned int)(params.amb_ns * params.amb_ns);
@@ -84,47 +101,67 @@ extern "C" __global__ void __raygen__rtrace()
 		root = ox9PrimaryRay(ray->origin, ray->dir, ray->max > OX9_FTINY ? ray->max : 0.0f, params.imm_irrad != 0);
 	}
 
-	ox9TraceRoot(T, root);
-	if (params.amb_collect) {
-		/* The tree does not depend on the records (a lookup ends its branch
-		 * in collect launches) and records are only added, so a tree whose
-		 * lookups all found records finds them in every later round. */
-		if (!T.missed && !T.overflow && done != 0xffffffffu)
-			atomicOr(&params.amb_done[done >> 5], 1u << (done & 31u));
-		return;
-	}
-
-	if (sample) {	/* ambsample() */
-		float zd = T.length;
-		if (zd <= OX9_FTINY) {
-			sample->ok = 0;
-			sample->v = make_float3(0.0f, 0.0f, 0.0f);
-			sample->d = 0.0f;
-			sample->p = root.org;
+	for (int rep = 1; ; rep++) {	/* once, but for -as */
+		if (reps) {			/* ambsample() with n = rep: no collision test */
+			bool ok;
+			if (!ox9AmbSampleRay(T, idx.y, idx.x, root, ok) || !ok)
+				return;
+		}
+		ox9TraceRoot(T, root);
+		if (params.amb_collect) {
+			/* The tree does not depend on the records (a lookup ends its branch
+			 * in collect launches) and records are only added, so a tree whose
+			 * lookups all found records finds them in every later round. */
+			if (!T.missed && !T.overflow && done != 0xffffffffu)
+				atomicOr(&params.amb_done[done >> 5], 1u << (done & 31u));
 			return;
 		}
-		sample->ok = 1;
-		sample->v = T.value;
-		sample->d = 1.0f / zd;
-		const float zmax = 10.0f * params.cusize + 1000.0f;
-		if (zd > zmax)
-			zd = zmax;
-		sample->p = root.org + root.dir * zd;
+
+		if (reps) {		/* update the recorded value */
+			const float zd = T.length;
+			if (zd <= OX9_FTINY)
+				return;
+			if (zd * sample->d < 1.0f)	/* new/closer distance? */
+				sample->d = 1.0f / zd;
+			const float w = 1.0f / (rep + 1);
+			sample->v = sample->v * (rep * w) + T.value * w;
+			if (rep >= reps)
+				return;
+			continue;
+		}
+		if (sample) {	/* ambsample() */
+			float zd = T.length;
+			if (zd <= OX9_FTINY) {
+				sample->ok = 0;
+				sample->v = make_float3(0.0f, 0.0f, 0.0f);
+				sample->d = 0.0f;
+				sample->p = root.org;
+				return;
+			}
+			sample->ok = 1;
+			sample->v = T.value;
+			sample->d = 1.0f / zd;
+			const float zmax = 10.0f * params.cusize + 1000.0f;
+			if (zd > zmax)
+				zd = zmax;
+			sample->p = root.org + root.dir * zd;
+			return;
+		}
+		ray->val = T.value;
+		ray->mirror = T.mirror;
+		ray->length = T.length;
+		ray->mirrored_length = T.length;	/* -oR: approximated by -oX (see OPTIX9_PORT.md) */
+		ray->hit_p = T.hit_p;
+		ray->hit_n = T.hit_n;
+		ray->hit_pert = T.hit_pert;
+		ray->hit_t = T.hit_t;
+		ray->hit_rod = T.hit_rod;
+		ray->hit_u = T.hit_u;
+		ray->hit_v = T.hit_v;
+		ray->hit_obj = T.hit_obj;
+		ray->hit_flips = T.hit_flips;
 		return;
 	}
-	ray->val = T.value;
-	ray->mirror = T.mirror;
-	ray->length = T.length;
-	ray->mirrored_length = T.length;	/* -oR: approximated by -oX (see OPTIX9_PORT.md) */
-	ray->hit_p = T.hit_p;
-	ray->hit_n = T.hit_n;
-	ray->hit_pert = T.hit_pert;
-	ray->hit_t = T.hit_t;
-	ray->hit_rod = T.hit_rod;
-	ray->hit_u = T.hit_u;
-	ray->hit_v = T.hit_v;
-	ray->hit_obj = T.hit_obj;
-	ray->hit_flips = T.hit_flips;
 }
 
 /* ---- Hits ---- */

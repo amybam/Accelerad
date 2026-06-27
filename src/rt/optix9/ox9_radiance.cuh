@@ -72,6 +72,10 @@
 #define OX9_MAT_DIELECTRIC	16
 #define OX9_MAT_INTERFACE	20
 #define OX9_MAT_CLIP		42
+#define OX9_MAT_MIST		32
+#define OX9_MAT_ASHIKHMIN	52
+#define OX9_MAT_DIRECT1		50
+#define OX9_MAT_DIRECT2		51
 
 /* Source flags (rt/source.h) */
 #define OX9_SDISTANT	01
@@ -162,7 +166,10 @@ struct Ox9Ray {
 					 * mark: ns is the contribution bin, -1 for none */
 	float3 ux;		/* hemisphere: tangent axis */
 	float sbase;	/* dist where the shadow-ray chain began (for Ts) */
-	float3 cext;	/* extinction of the medium the ray travels in (dielectric, interface) */
+	float3 cext;	/* extinction of the medium the ray travels in (-me, mist, dielectric, interface) */
+	float3 albedo;	/* scattering albedo of that medium (-ma, mist) */
+	float gecc;		/* its Heyney-Greenstein eccentricity (-mg, mist) */
+	unsigned int mist;	/* bits of the mists with source lists the ray is in (r->slights) */
 	unsigned int clip;	/* clipset: bits of the modifiers antimatter has clipped (Ox9Object.clip) */
 	int mstate;		/* -or: OX9_M_NONE, or OX9_M_CHAIN for a ray whose mcol is the root's,
 					 * or OX9_M_MIRROR in the subtree that makes it */
@@ -176,6 +183,8 @@ struct Ox9Ray {
 #define OX9_HEMI	1
 #define OX9_IRRAD	2	/* root of -I: evaluated without tracing */
 #define OX9_MARK	3	/* rcontrib -V: end of a tracked ray's tree; coef holds the saved root value */
+#define OX9_SCATTER	5	/* srcscatter() of a ray in a scattering medium: org and dir are the
+					 * ray's, rmax its length (stack entry made by ox9Participate()) */
 #define OX9_LOOKUP	4	/* irradiance cache lookup: org is the point, dir the normal, coef the
 					 * ambient coefficient (ray coef times acol), dist includes the hit */
 
@@ -318,6 +327,9 @@ static __device__ bool ox9Spawn(Ox9Tracer &T, const Ox9Ray &p, const Ox9Surf &s,
 	c.kind = OX9_RAY;
 	c.sbase = p.sbase;
 	c.cext = p.cext;
+	c.albedo = p.albedo;
+	c.gecc = p.gecc;
+	c.mist = p.mist;
 	c.clip = p.clip;
 	c.mstate = p.mstate == OX9_M_MIRROR ? OX9_M_MIRROR : OX9_M_NONE;	/* RAYREFL rays get clipset, the others newcset: the same but after antimatter */
 	c.weight *= ox9ExtinctEstimate(p.cext, s.rot);
@@ -346,6 +358,34 @@ static __forceinline__ __device__ void ox9Push(Ox9Tracer &T, const Ox9Ray &r)
 		T.stack[T.sp++] = r;
 	else
 		T.overflow = true;
+}
+
+/* rayparticipate() for ray r over distance rot: returns the extinction
+ * (which the caller applies to r's coefficient). A non-shadow ray in a
+ * scattering medium also gets the ambient in-scattering added here and, if
+ * it is in a mist with sources, an OX9_SCATTER entry for srcscatter(). */
+static __device__ float3 ox9Participate(Ox9Tracer &T, const Ox9Ray &r, float rot)
+{
+	if ((r.kind != OX9_RAY) | (fmaxf(r.cext.x, fmaxf(r.cext.y, r.cext.z)) <= 1.0f / OX9_FHUGE))
+		return f3(1.0f);	/* no medium (rayirrad() has none either) */
+	const bool shadow = (r.crtype & OX9_SHADOW) != 0;
+	float3 e = r.cext * rot;
+	if (shadow)		/* no scattering for sources */
+		e = e * (f3(1.0f) - r.albedo);
+	const float3 ce = f3(e.x <= OX9_FTINY ? 1.0f : e.x > 92.0f ? 0.0f : expf(-e.x),
+		e.y <= OX9_FTINY ? 1.0f : e.y > 92.0f ? 0.0f : expf(-e.y),
+		e.z <= OX9_FTINY ? 1.0f : e.z > 92.0f ? 0.0f : expf(-e.z));
+	if (shadow | (fmaxf(r.albedo.x, fmaxf(r.albedo.y, r.albedo.z)) <= OX9_FTINY))
+		return ce;
+	ox9AddValue(T, r.mstate, r.coef * r.albedo * params.mist_amb * (f3(1.0f) - ce));	/* ambient in-scattering */
+	if (r.mist && (rot < OX9_FHUGE * 0.99f) & (r.gecc < 1.0f - OX9_FTINY) & !params.amb_collect) {
+		Ox9Ray q = r;	/* source in-scattering, done by ox9Shade() when it comes off the stack */
+		q.kind = OX9_SCATTER;
+		q.rmax = rot;
+		q.lengthen = 0;
+		ox9Push(T, q);
+	}
+	return ce;
 }
 
 /* raytrans(): continue the ray through the surface unchanged. */
@@ -454,6 +494,7 @@ struct Ox9CalcRay {
 	float3 np;			/* NxP, NyP, NzP */
 	float rdotp;		/* RdotP */
 	float3 c;			/* CrP, CgP, CbP */
+	float3 da;			/* DxA, DyA, DzA */
 };
 
 /* World coordinates (rcontrib's bin expressions). */
@@ -520,6 +561,9 @@ static __device__ double ox9Chan(const Ox9CalcRay &c, int n)
 	case OX9_CHAN_CRP: return c.c.x;
 	case OX9_CHAN_CGP: return c.c.y;
 	case OX9_CHAN_CBP: return c.c.z;
+	case OX9_CHAN_DXA: return c.da.x;
+	case OX9_CHAN_DYA: return c.da.y;
+	case OX9_CHAN_DZA: return c.da.z;
 	default: return 0.0;
 	}
 }
@@ -910,6 +954,7 @@ static __device__ void ox9CalcSurf(Ox9CalcRay &c, const Ox9Ray &r, const Ox9Surf
 	c.np = f3(0.0f);
 	c.rdotp = 0.0f;
 	c.c = f3(0.0f);
+	c.da = f3(0.0f);
 }
 
 /* Evaluate function fi at the surface into out[]; OX9_CALC_OK if usable. */
@@ -1339,7 +1384,7 @@ struct Ox9PartIter {
 	Ox9PartNode root;
 };
 
-static __device__ void ox9PartBegin(Ox9PartIter &it, int sn, const Ox9Ray &r, const float3 &rorg)
+static __device__ void ox9PartBegin(Ox9PartIter &it, int sn, const Ox9Ray &r, const float3 &rorg, bool nopart = false)
 {
 	const Ox9Source &src = params.sources[sn];
 	int base = sn;
@@ -1351,7 +1396,7 @@ static __device__ void ox9PartBegin(Ox9PartIter &it, int sn, const Ox9Ray &r, co
 	it.sp = 0;
 	it.root.p = whole;
 	it.mode = 1;
-	if (params.srcsizerat <= OX9_FTINY ||
+	if (nopart || params.srcsizerat <= OX9_FTINY ||
 			!(otype == OX9_OBJ_FACE || otype == OX9_OBJ_RING || otype == OX9_OBJ_CYLINDER))
 		return;	/* nopart() */
 
@@ -1639,6 +1684,44 @@ struct Ox9AnisoDat {
 	float pdot;
 };
 
+/* ashikhmin.c: Ashikhmin-Shirley (ashik2) */
+struct Ox9AshikDat {
+	int specfl;
+	float3 mcolor, scolor, u, v, pnorm;
+	float u_power, v_power, pdot;
+};
+
+/* schlick_fres() */
+static __forceinline__ __device__ float ox9Schlick(float dprod)
+{
+	const float pf = 1.0f - dprod;
+	return pf * pf * pf * pf * pf;
+}
+
+/* dirashik() */
+static __device__ float3 ox9DirAshik(const Ox9AshikDat &np, const Ox9Ray &r, const float3 &ldir, float omega)
+{
+	const float ldot = dot(np.pnorm, ldir);
+	if (ldot < 0.0f)
+		return f3(0.0f);	/* wrong side */
+	float3 cval = np.mcolor * (ldot * omega * (1.0f / OX9_PI) * (1.0f - ox9Schlick(ldot)));
+	if (!(np.specfl & OX9_SP_REFL))
+		return cval;
+	float3 h = ldir - r.dir;	/* half vector */
+	normalizeLen(h);
+	double d1 = dot(np.u, h);
+	d1 *= d1 * np.u_power;
+	double d2 = dot(np.v, h);
+	d2 *= d2 * np.v_power;
+	double d = dot(np.pnorm, h);
+	d = pow(d, (d1 + d2) / (1.0 - d * d));
+	d *= sqrt((np.u_power + 1.0) * (np.v_power + 1.0));
+	d /= 8.0 * OX9_PI_D * dot(ldir, h) * fmaxf(ldot, np.pdot);
+	if (d > OX9_FTINY)		/* worth using? */
+		cval += np.scolor * (float)(d * ldot * omega);
+	return cval;
+}
+
 /* diraniso() */
 static __device__ float3 ox9DirAniso(const Ox9AnisoDat &np, const Ox9Ray &r, const float3 &ldir, float omega)
 {
@@ -1869,6 +1952,15 @@ static __device__ __noinline__ float3 ox9DirBsdf(const Ox9BsdfDat &np, const flo
 #define OX9_DIR_BRDF	2	/* dirbrdf() */
 #define OX9_DIR_ANISO	3	/* diraniso() */
 #define OX9_DIR_BSDF	4	/* dir_bsdf(), dir_brdf(), dir_btdf() */
+#define OX9_DIR_SCATTER	5	/* srcscatter(): one sample per source of the ray's mists */
+#define OX9_DIR_ASHIK	6	/* dirashik() */
+
+/* srcscatter() at one sample position along the ray. */
+struct Ox9ScatDat {
+	float3 k;		/* cext * albedo * extinction to the sample * rot / (4 pi nsamps) */
+	float len;		/* the ray's length */
+	int nsamps;
+};
 struct Ox9DirDat {
 	int kind;
 	union {
@@ -1876,6 +1968,8 @@ struct Ox9DirDat {
 		Ox9BrdfDat b;
 		Ox9AnisoDat a;
 		Ox9BsdfDat d;
+		Ox9ScatDat sc;
+		Ox9AshikDat as;
 	};
 };
 
@@ -1888,6 +1982,16 @@ static __device__ float3 ox9DirCoef(const Ox9DirDat &d, const Ox9Ray &r, const O
 	case OX9_DIR_BRDF: return ox9DirBrdf(d.b, r, s, ldir, dom);
 	case OX9_DIR_ANISO: return ox9DirAniso(d.a, r, ldir, dom);
 	case OX9_DIR_BSDF: return ox9DirBsdf(d.d, ldir, dom, rng);
+	case OX9_DIR_ASHIK: return ox9DirAshik(d.as, r, ldir, dom);
+	case OX9_DIR_SCATTER: {
+		float p = 1.0f;		/* P(theta) */
+		if (r.gecc > OX9_FTINY) {
+			const float g = r.gecc;
+			const float d = 1.0f + g * g - 2.0f * g * dot(r.dir, ldir);
+			p = (1.0f - g * g) / (d * sqrtf(d));
+		}
+		return d.sc.k * (p * dom);
+	}
 	default: return f3(0.0f);
 	}
 }
@@ -1897,20 +2001,25 @@ static __device__ void ox9Direct(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf &s
 {
 	if (params.amb_collect)
 		return;		/* only finding where records are missing */
+	const bool scatter = nd.kind == OX9_DIR_SCATTER;	/* srcscatter(): no srcskip(), nopart() */
 	for (int sn = 0; sn < params.source_count; sn++) {
 		const Ox9Source &src = params.sources[sn];
-						/* srcskip() */
-		if (src.sflags & OX9_SSKIP)
-			continue;
-		if ((src.sflags & (OX9_SPROX | OX9_SDISTANT)) == OX9_SPROX) {
-			const float3 dv = s.rop - src.sloc;
-			const float lim = src.prox + src.srad;
-			if (dot(dv, dv) > lim * lim)
+		if (scatter) {
+			if (!(src.mist & r.mist))
+				continue;	/* not in r->slights */
+		} else {			/* srcskip() */
+			if (src.sflags & OX9_SSKIP)
 				continue;
+			if ((src.sflags & (OX9_SPROX | OX9_SDISTANT)) == OX9_SPROX) {
+				const float3 dv = s.rop - src.sloc;
+				const float lim = src.prox + src.srad;
+				if (dot(dv, dv) > lim * lim)
+					continue;
+			}
 		}
 		Ox9PartIter it;
 		Ox9Part part;
-		ox9PartBegin(it, sn, r, s.rop);
+		ox9PartBegin(it, sn, r, s.rop, scatter);
 		int np = 0;		/* leaf count (si->np) */
 		while (ox9PartNext(it, s.rop, part))
 			np++;
@@ -1927,20 +2036,23 @@ static __device__ void ox9Direct(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf &s
 			sr.org = s.rop;
 			sr.dir = ldir;
 			sr.coef = r.coef * coef;
-			sr.weight = r.weight;
+			sr.weight = scatter ? 1.0f : r.weight;	/* srcscatter(): srcray() with no parent */
 			sr.rmax = 0.0f;
 			sr.dist = r.dist + s.rot;
-			sr.crtype = r.crtype | OX9_SHADOW;
-			sr.rlvl = r.rlvl + 1;
+			sr.crtype = scatter ? OX9_SHADOW : r.crtype | OX9_SHADOW;
+			sr.rlvl = scatter ? 0 : r.rlvl + 1;
 			sr.rsrc = sn;
 			sr.lengthen = 0;
 			sr.adepth = r.adepth;
 			sr.kind = OX9_RAY;
 			sr.sbase = sr.dist;
 			sr.cext = r.cext;
+			sr.albedo = r.albedo;
+			sr.gecc = r.gecc;
+			sr.mist = r.mist;
 			sr.clip = r.clip;
 			sr.mstate = r.mstate == OX9_M_MIRROR ? OX9_M_MIRROR : OX9_M_NONE;
-			if (ox9ExtinctEstimate(r.cext, s.rot) <= 0.0f)
+			if (!scatter && ox9ExtinctEstimate(r.cext, s.rot) <= 0.0f)
 				continue;	/* rayorigin() fails */
 			/* Trace the shadow ray now. Shadow rays only continue through
 			 * transmitting surfaces and mirrors, one ray at a time, so this
@@ -2242,6 +2354,9 @@ static __device__ void ox9PushHemi(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf 
 	h.adepth = r.adepth + 1;
 	h.sbase = r.sbase;
 	h.cext = r.cext;
+	h.albedo = r.albedo;
+	h.gecc = r.gecc;
+	h.mist = r.mist;
 	h.clip = r.clip;
 	h.mstate = r.mstate == OX9_M_MIRROR ? OX9_M_MIRROR : OX9_M_NONE;
 	h.weight *= ox9ExtinctEstimate(r.cext, s.rot);
@@ -2679,6 +2794,60 @@ static __device__ void ox9ShadeGlass(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, 
 
 /* m_mirror(): mirror, including relays to virtual sources. */
 /* Returns the alternate material to shade with instead, or -1 when done. */
+/* m_direct(): prism1 and prism2 send the ray on in the direction(s) their
+ * function gives; a ray aimed at a virtual source only for that source's
+ * projection. func returns coefficient and direction per projection. */
+static __device__ void ox9ShadeDirect(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m)
+{
+	const Ox9Source *src = r.rsrc >= 0 ? &params.sources[r.rsrc] : NULL;
+	if (src && src->obj != s.obj)
+		return;		/* got the wrong guy */
+	const Ox9Function &f = params.functions[m.func];
+	Ox9CalcRay c;
+	ox9CalcSurf(c, r, s);
+	ox9CalcXf(c, f, s.inst);
+	if (src) {		/* DxA, DyA, DzA: towards the source aimed at next */
+		const Ox9Source &sp = params.sources[src->next];
+		float3 d = sp.sloc;
+		if (!(sp.sflags & OX9_SDISTANT)) {
+			d = sp.sloc - s.rop;
+			normalizeLen(d);
+		}
+		const double *x = c.xf;
+		c.da = f3((float)((d.x * x[0] + d.y * x[3] + d.z * x[6]) / c.sca),
+			(float)((d.x * x[1] + d.y * x[4] + d.z * x[7]) / c.sca),
+			(float)((d.x * x[2] + d.y * x[5] + d.z * x[8]) / c.sca));
+	}
+	double v[8];
+	if (ox9CalcStatus(ox9CalcRun(params.func_code, f.entry, c, NULL, v, NULL)) != OX9_CALC_OK)
+		return;		/* "compute error" */
+	const Ox9Instance &inst = params.instances[s.inst];
+	for (int n = 0; n < 2; n++) {
+		if (n == 0 ? !(m.type == OX9_MAT_DIRECT1 || !src || src->pn == 0) :
+				!(m.type == OX9_MAT_DIRECT2 && (!src || src->pn == 1)))
+			continue;
+		const float3 coef = f3((float)v[4 * n]);
+		Ox9Ray nr;
+		if (!ox9Spawn(T, r, s, OX9_TRANS, &coef, nr))
+			continue;
+		double w[3], u[3];
+		for (int j = 0; j < 3; j++)		/* multv3(rdir, rdir, mf->fxp->xfm) */
+			w[j] = v[4 * n + 1] * f.fxf[j] + v[4 * n + 2] * f.fxf[3 + j] + v[4 * n + 3] * f.fxf[6 + j];
+		if (inst.has_xf) {				/* multv3(rdir, rdir, r->rox->f.xfm) */
+			for (int j = 0; j < 3; j++)
+				u[j] = w[0] * inst.fxf[j] + w[1] * inst.fxf[3 + j] + w[2] * inst.fxf[6 + j];
+			w[0] = u[0], w[1] = u[1], w[2] = u[2];
+		}
+		nr.dir = f3((float)w[0], (float)w[1], (float)w[2]);
+		if (normalizeLen(nr.dir) == 0.0f)
+			continue;	/* "compute error" */
+		if (src)
+			nr.rsrc = src->next;
+		nr.lengthen = r.lengthen && s.flat;
+		ox9Push(T, nr);
+	}
+}
+
 static __device__ int ox9ShadeMirror(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m)
 {
 	const Ox9Source *src = r.rsrc >= 0 ? &params.sources[r.rsrc] : NULL;
@@ -2983,6 +3152,108 @@ static __device__ void ox9ShadeAniso(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, 
 	dd.a = nd;
 }
 
+/* ashiksamp(): sample the Ashikhmin-Shirley specular lobe. */
+static __device__ void ox9AshikSamp(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf &s, const Ox9AshikDat &np)
+{
+	Ox9Ray sr;
+	if (!ox9Spawn(T, r, s, OX9_SPECULAR, &np.scolor, sr))
+		return;
+	int nstarget = 1;
+	if (params.specjitter > 1.5f) {	/* multiple samples? */
+		nstarget = (int)(params.specjitter * r.weight + 0.5f);
+		if (sr.weight <= params.minweight * nstarget)
+			nstarget = (int)(sr.weight / params.minweight);
+		if (nstarget > OX9_MAXSAMP)
+			nstarget = OX9_MAXSAMP;
+		if (nstarget > 1) {
+			const float d = 1.0f / nstarget;
+			sr.coef = sr.coef * d;
+			sr.weight *= d;
+		} else
+			nstarget = 1;
+	}
+	const int maxiter = 10 * nstarget;	/* MAXITER */
+	for (int nstaken = 0, ntrials = 0; nstaken < nstarget && ntrials < maxiter; ntrials++) {
+		const float rv0 = T.rng.uniform(), rv1 = T.rng.uniform();
+		const float d = 2.0f * OX9_PI * rv0;
+		float cosph = sqrtf(np.v_power + 1.0f) * cosf(d);
+		float sinph = sqrtf(np.u_power + 1.0f) * sinf(d);
+		const float n = 1.0f / sqrtf(cosph * cosph + sinph * sinph);
+		cosph *= n;
+		sinph *= n;
+		const float costh = powf(rv1, 1.0f / (np.u_power * cosph * cosph + np.v_power * sinph * sinph + 1.0f));
+		if (costh <= OX9_FTINY)
+			continue;
+		const float sinth = sqrtf(1.0f - costh * costh);
+		const float3 h = np.u * (cosph * sinth) + np.v * (sinph * sinth) + np.pnorm * costh;
+		Ox9Ray c = sr;
+		c.dir = r.dir + h * (-2.0f * dot(h, r.dir));
+		if (dot(c.dir, s.ron) <= OX9_FTINY)
+			continue;	/* sample rejection test */
+		normalizeLen(c.dir);
+		ox9Push(T, c);
+		nstaken++;
+	}
+}
+
+/* m_ashikhmin(): ashik2. Shadow rays never get here (it is opaque). */
+static __device__ void ox9ShadeAshik(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m, Ox9DirDat &dd)
+{
+	if (s.rod < 0.0f) {		/* back side */
+		if (!params.backvis) {
+			ox9RayTrans(T, r, s);
+			return;
+		}
+		ox9Flip(s);
+	}
+	Ox9AshikDat nd;
+	nd.mcolor = f3(m.arg[0], m.arg[1], m.arg[2]);
+	nd.scolor = f3(m.arg[3], m.arg[4], m.arg[5]);
+	nd.specfl = 0;
+	nd.u_power = m.arg[6];
+	nd.v_power = m.arg[7];
+	nd.pdot = ox9RayNormal(nd.pnorm, s, r.dir);	/* perturb normal */
+	if (nd.pdot < 0.001f)
+		nd.pdot = 0.001f;		/* non-zero for dirashik() */
+	nd.mcolor = nd.mcolor * s.pcol;	/* modify diffuse color */
+	if (bright(nd.scolor) > OX9_FTINY) {	/* adjust specular color */
+		nd.specfl |= OX9_SP_REFL;
+		if (params.specthresh >= bright(nd.scolor) - OX9_FTINY)
+			nd.specfl |= OX9_SP_RBLT;
+		const float fres = ox9Schlick(nd.pdot);	/* Schlick's Fresnel approximation */
+		nd.scolor = nd.scolor + (f3(1.0f) - nd.scolor) * fres;
+	}
+	if (s.flat)
+		nd.specfl |= OX9_SP_FLAT;
+						/* getacoords_as() */
+	double uv[3];
+	if (ox9EvalFunc(m.func, r, s, uv) == OX9_CALC_OK) {
+		const Ox9Function &f = params.functions[m.func];
+		double w[3];
+		for (int j = 0; j < 3; j++)		/* multv3(u, u, mf->fxp->xfm) */
+			w[j] = uv[0] * f.fxf[j] + uv[1] * f.fxf[3 + j] + uv[2] * f.fxf[6 + j];
+		nd.u = f3((float)w[0], (float)w[1], (float)w[2]);
+	} else
+		nd.u = f3(0.0f);
+	nd.v = cross(nd.pnorm, nd.u);
+	if (normalizeLen(nd.v) == 0.0f) {	/* "bad orientation vector": punt */
+		nd.u = ox9PerpendicularRandom(T.rng, nd.pnorm);
+		nd.v = cross(nd.pnorm, nd.u);
+		nd.u_power = nd.v_power = 2.0f / (1.0f / (nd.u_power + 1e-5f) + 1.0f / (nd.v_power + 1e-5f));
+	} else
+		nd.u = cross(nd.v, nd.pnorm);
+	if ((nd.specfl & (OX9_SP_REFL | OX9_SP_RBLT)) == OX9_SP_REFL)
+		ox9AshikSamp(T, r, s, nd);	/* specular sampling */
+	if (bright(nd.mcolor) > OX9_FTINY) {	/* diffuse interreflection */
+		float3 ctmp = nd.mcolor;
+		if (nd.specfl & OX9_SP_RBLT)	/* add in specular as well */
+			ctmp += nd.scolor;
+		ox9Ambient(T, r, s, ctmp, nd.pnorm);
+	}
+	dd.kind = OX9_DIR_ASHIK;
+	dd.as = nd;
+}
+
 /* Special log for extinction coefficients (dielectric.c mylog()). */
 static __forceinline__ __device__ float ox9MyLog(float x)
 {
@@ -3266,24 +3537,32 @@ static __device__ void ox9ShadeDielectric(Ox9Tracer &T, Ox9Ray r, Ox9Surf &s, co
 	}
 	const bool flatsurface = s.flat && (!hastexture || (r.crtype & OX9_AMBIENT));
 	float nratio = m.type == OX9_MAT_DIELECTRIC ? m.arg[3] + m.arg[4] * (1.0f / 500.0f) : m.arg[3] / m.arg[7];
-	float3 ctrans;
+	float3 ctrans, talb = f3(0.0f);
 	const float3 c1 = f3(-ox9MyLog(m.arg[0] * s.pcol.x), -ox9MyLog(m.arg[1] * s.pcol.y), -ox9MyLog(m.arg[2] * s.pcol.z));
 	if (cos1 < 0.0f) {		/* inside */
 		hastexture = -hastexture;
 		cos1 = -cos1;
 		dnorm = -dnorm;
 		r.cext = c1;
-		ctrans = m.type == OX9_MAT_INTERFACE ?
-			f3(-ox9MyLog(m.arg[4] * s.pcol.x), -ox9MyLog(m.arg[5] * s.pcol.y), -ox9MyLog(m.arg[6] * s.pcol.z)) :
-			f3(0.0f);	/* cextinction: no -me on the GPU */
+		r.albedo = f3(0.0f);
+		r.gecc = 0.0f;
+		if (m.type == OX9_MAT_INTERFACE)
+			ctrans = f3(-ox9MyLog(m.arg[4] * s.pcol.x), -ox9MyLog(m.arg[5] * s.pcol.y), -ox9MyLog(m.arg[6] * s.pcol.z));
+		else {
+			ctrans = params.cext;	/* cextinction, salbedo */
+			talb = params.albedo;
+		}
 	} else {				/* outside */
 		nratio = 1.0f / nratio;
 		ctrans = c1;
-		if (m.type == OX9_MAT_INTERFACE)
+		if (m.type == OX9_MAT_INTERFACE) {
 			r.cext = f3(-ox9MyLog(m.arg[4] * s.pcol.x), -ox9MyLog(m.arg[5] * s.pcol.y), -ox9MyLog(m.arg[6] * s.pcol.z));
+			r.albedo = f3(0.0f);
+			r.gecc = 0.0f;
+		}
 	}
 	if (self)		/* rayparticipate() with the medium found here */
-		r.coef = r.coef * ox9Extinction(r.cext, s.rot);
+		r.coef = r.coef * ox9Participate(T, r, s.rot);
 	float d2 = 1.0f - nratio * nratio * (1.0f - cos1 * cos1);	/* cos theta2 */
 	float refl;
 	Ox9Ray c;
@@ -3311,6 +3590,7 @@ static __device__ void ox9ShadeDielectric(Ox9Tracer &T, Ox9Ray r, Ox9Surf &s, co
 			}
 			normalizeLen(c.dir);
 			c.cext = ctrans;
+			c.albedo = talb;
 			c.lengthen = r.lengthen && (flatsurface || ((1.0f - OX9_FTINY <= nratio) & (nratio <= 1.0f + OX9_FTINY)));
 			ox9Push(T, c);
 		}
@@ -3345,6 +3625,78 @@ static __device__ void ox9ShadeClip(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf
 	}
 }
 
+/* m_mist(): the ray continues with the medium changed. func2 holds the
+ * mist's bit (0 without a source list), func3 its number of real arguments. */
+static __device__ void ox9ShadeMist(Ox9Tracer &T, Ox9Ray r, Ox9Surf &s, const Ox9Material &m, bool self)
+{
+	const int nf = m.func3;
+	const unsigned int bit = (unsigned int)m.func2;
+	const float3 mext = nf > 2 ? f3(m.arg[0], m.arg[1], m.arg[2]) * s.pcol : f3(0.0f);
+	Ox9Ray c;
+	if (!ox9Spawn(T, r, s, OX9_TRANS, NULL, c)) {
+		if (self)
+			ox9Participate(T, r, s.rot);	/* the value is only the scattering */
+		return;
+	}
+	c.dir = r.dir;
+	if (s.rod > 0.0f) {		/* entering ray */
+		c.cext = r.cext + mext;
+		if (nf > 5)
+			c.albedo = f3(m.arg[3], m.arg[4], m.arg[5]);
+		if (nf > 6)
+			c.gecc = m.arg[6];
+		c.mist = r.mist | bit;
+	} else {				/* leaving ray */
+		if (bit && !(r.mist & bit)) {	/* it started inside: fix its medium */
+			r.cext = r.cext + mext;
+			if (nf > 5)
+				r.albedo = f3(m.arg[3], m.arg[4], m.arg[5]);
+			if (nf > 6)
+				r.gecc = m.arg[6];
+			r.mist |= bit;
+		}
+		c.cext = f3(fmaxf(r.cext.x - mext.x, params.cext.x), fmaxf(r.cext.y - mext.y, params.cext.y),
+			fmaxf(r.cext.z - mext.z, params.cext.z));
+		if (nf > 5)
+			c.albedo = params.albedo;
+		if (nf > 6)
+			c.gecc = params.gecc;
+		c.mist = r.mist & ~bit;
+	}
+	if (self)		/* rayparticipate() with the medium found here */
+		c.coef = c.coef * ox9Participate(T, r, s.rot);
+	c.lengthen = r.lengthen;
+	c.mstate = ox9ChainChild(r.mstate);
+	ox9Push(T, c);
+}
+
+/* srcscatter(): the samples along a ray in a mist with sources. */
+static __device__ void ox9ScatterBegin(const Ox9Ray &r, Ox9DirDat &dd)
+{
+	int nsamps;
+	dd.kind = OX9_DIR_SCATTER;
+	dd.sc.len = r.rmax;
+	if (params.ssampdist <= OX9_FTINY || (nsamps = (int)(r.rmax / params.ssampdist + 0.5f)) < 1)
+		nsamps = 1;
+	else if (nsamps > 16)
+		nsamps = 16;	/* MAXSSAMP */
+	dd.sc.nsamps = nsamps;
+}
+
+/* Sample position pass of srcscatter(); false when too far away. */
+static __device__ bool ox9ScatterPass(Ox9Tracer &T, const Ox9Ray &r, int pass, Ox9Surf &ws, Ox9DirDat &dd)
+{
+	const float t = dd.sc.len * (pass + T.rng.uniform()) / dd.sc.nsamps;
+	const float3 e = r.cext * t;
+	const float3 cvext = f3(e.x > 92.0f ? 0.0f : expf(-e.x), e.y > 92.0f ? 0.0f : expf(-e.y), e.z > 92.0f ? 0.0f : expf(-e.z));
+	if (fmaxf(cvext.x, fmaxf(cvext.y, cvext.z)) <= OX9_FTINY)
+		return false;
+	ws.rop = r.org + r.dir * t;
+	ws.rot = t;
+	dd.sc.k = r.cext * r.albedo * cvext * (dd.sc.len / (4.0f * OX9_PI * dd.sc.nsamps));
+	return true;
+}
+
 template <bool SHADOW>
 static __device__ void ox9Shade(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, int material)
 {
@@ -3353,8 +3705,19 @@ static __device__ void ox9Shade(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, int m
 	Job jobs[NJOBS];
 	int nj = 1;
 	jobs[0] = { material, 1.0f, s.pcol, s.pert };
-	const float3 ce = ox9Extinction(r.cext, s.rot);	/* rayparticipate() */
-	if (s.obj >= 0 && (params.objects[s.obj].clip & r.clip)) {	/* raycont(): clipped */
+	const bool clipped = s.obj >= 0 && (params.objects[s.obj].clip & r.clip);
+	/* A dielectric or mist hit by the ray itself changes the medium the ray
+	 * crossed, so it does rayparticipate(); mixtures shade copies, whose
+	 * changes stay with them. */
+	bool selfmed = false;
+	if (!clipped && material >= 0) {
+		const Ox9Material &m0 = params.materials[material];
+		selfmed = (m0.type == OX9_MAT_DIELECTRIC || m0.type == OX9_MAT_INTERFACE || m0.type == OX9_MAT_MIST) &&
+			!(m0.flags & OX9_MF_UNHANDLED) &&
+			!(params.do_irrad && !(r.crtype & ~(OX9_PRIMARY | OX9_TRANS)));
+	}
+	const float3 ce = selfmed ? f3(1.0f) : ox9Participate(T, r, s.rot);	/* rayparticipate() */
+	if (clipped) {	/* raycont(): clipped */
 		Ox9Ray rr = r;
 		rr.coef = rr.coef * ce;
 		ox9RayTrans(T, rr, s);
@@ -3368,15 +3731,7 @@ static __device__ void ox9Shade(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, int m
 			rr.coef = rr.coef * j.scale;
 			rr.weight *= j.scale;
 		}
-		/* A dielectric hit by the ray itself changes the medium the ray
-		 * crossed; mixtures shade copies, whose changes stay with them. */
-		bool self = false;
-		if (job == 0 && j.material >= 0) {
-			const Ox9Material &m0 = params.materials[j.material];
-			self = (m0.type == OX9_MAT_DIELECTRIC || m0.type == OX9_MAT_INTERFACE) &&
-				!(m0.flags & OX9_MF_UNHANDLED) &&
-				!(params.do_irrad && !(rr.crtype & ~(OX9_PRIMARY | OX9_TRANS)));
-		}
+		const bool self = job == 0 && selfmed;
 		if (!self)
 			rr.coef = rr.coef * ce;
 		Ox9Surf w = base;
@@ -3393,7 +3748,8 @@ static __device__ void ox9Shade(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, int m
 			const Ox9Material *m = &params.materials[material];
 			const bool islight = m->type == OX9_MAT_LIGHT || m->type == OX9_MAT_ILLUM ||
 				m->type == OX9_MAT_GLOW || m->type == OX9_MAT_SPOT;
-			if (params.do_irrad && !(rr.crtype & ~(OX9_PRIMARY | OX9_TRANS)) && m->type != OX9_MAT_CLIP) {
+			if (params.do_irrad && !(rr.crtype & ~(OX9_PRIMARY | OX9_TRANS)) &&
+					m->type != OX9_MAT_CLIP && m->type != OX9_MAT_SCATTER) {
 				if (m->flags & OX9_MF_TRANSP) {
 					ox9RayTrans(T, rr, w);
 					break;
@@ -3444,11 +3800,26 @@ static __device__ void ox9Shade(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, int m
 			case OX9_MAT_CLIP:
 				ox9ShadeClip(T, rr, w, *m);
 				break;
+			case OX9_MAT_MIST:
+				ox9ShadeMist(T, rr, w, *m, self && depth == 0);
+				break;
+			case OX9_MAT_SCATTER:
+				if constexpr (!SHADOW)
+					ox9ScatterBegin(rr, dd);
+				break;
 			case OX9_MAT_PLASTIC2:
 			case OX9_MAT_METAL2:
 			case OX9_MAT_TRANS2:
 				if constexpr (!SHADOW)
 					ox9ShadeAniso(T, rr, w, *m, dd);
+				break;		/* shadow rays: blocked */
+			case OX9_MAT_DIRECT1:
+			case OX9_MAT_DIRECT2:
+				ox9ShadeDirect(T, rr, w, *m);
+				break;
+			case OX9_MAT_ASHIKHMIN:
+				if constexpr (!SHADOW)
+					ox9ShadeAshik(T, rr, w, *m, dd);
 				break;		/* shadow rays: blocked */
 			case OX9_MAT_MIRROR:
 				material = ox9ShadeMirror(T, rr, w, *m);
@@ -3475,10 +3846,14 @@ static __device__ void ox9Shade(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, int m
 				break;
 			}
 			if constexpr (!SHADOW) {
-				const int passes = dd.kind == OX9_DIR_BSDF ? dd.d.passes : dd.kind != OX9_DIR_NONE;
+				const int passes = dd.kind == OX9_DIR_BSDF ? dd.d.passes :
+					dd.kind == OX9_DIR_SCATTER ? dd.sc.nsamps : dd.kind != OX9_DIR_NONE;
 				for (int pass = 0; pass < passes; pass++) {
 					Ox9Surf ws = w;
-					if (pass) {		/* BSDF with a thickness: dir_btdf() from beneath */
+					if (dd.kind == OX9_DIR_SCATTER) {
+						if (!ox9ScatterPass(T, rr, pass, ws, dd))
+							break;	/* too far away */
+					} else if (pass) {		/* BSDF with a thickness: dir_btdf() from beneath */
 						ws.rop = w.rop + dd.d.offset;
 						dd.d.mode = OX9_BD_BTDF;
 					}
@@ -3560,6 +3935,13 @@ static __device__ void ox9Evaluate(Ox9Tracer &T, const Ox9Ray &r)
 		ox9SurfClear(s);
 		T.length = s.rot;
 		material = params.lamb;
+	} else if (!SHADOW && r.kind == OX9_SCATTER) {	/* srcscatter() of a ray already traced */
+		s.rot = 0.0f;
+		s.rop = r.org;
+		s.ron = -r.dir;
+		s.rod = 1.0f;
+		ox9SurfClear(s);
+		material = params.scatter_mat;
 	} else {
 		Ox9Hit hit;
 		const bool limited = r.rmax > OX9_FTINY;
@@ -3583,12 +3965,12 @@ static __device__ void ox9Evaluate(Ox9Tracer &T, const Ox9Ray &r)
 		} else {
 			if (r.lengthen)
 				T.length += OX9_FHUGE;
-			if (limited)
-				return;	/* hit the aft clipping plane */
-			sn = ox9SourceHit(r);
+			sn = limited ? -1 : ox9SourceHit(r);	/* limited: hit the aft clipping plane */
 			if (sn < 0) {
-				if (!SHADOW)
+				if (!SHADOW) {
 					T.hit_done = true;	/* the root missed: ro NULL, rot FHUGE */
+					ox9Participate(T, r, OX9_FHUGE);
+				}
 				return;
 			}
 			s.rot = OX9_FHUGE;
@@ -3722,7 +4104,10 @@ static __device__ Ox9Ray ox9PrimaryRay(float3 org, float3 dir, float rmax, bool 
 	r.adepth = 0;
 	r.kind = OX9_RAY;
 	r.sbase = 0.0f;
-	r.cext = f3(0.0f);
+	r.cext = params.cext;	/* rayorigin() with no parent */
+	r.albedo = params.albedo;
+	r.gecc = params.gecc;
+	r.mist = 0u;
 	r.clip = 0u;
 	r.mstate = OX9_M_CHAIN;
 	if (irrad) {
@@ -3762,7 +4147,10 @@ static __device__ bool ox9AmbSampleRay(Ox9Tracer &T, unsigned int rec, unsigned 
 	p.rsrc = -1;
 	p.adepth = q.level + 1;	/* rdepth++ before makeambient() */
 	p.sbase = 0.0f;
-	p.cext = f3(0.0f);		/* the medium and clip set of the record's ray are not kept */
+	p.cext = params.cext;	/* the medium and clip set of the record's ray are not kept */
+	p.albedo = params.albedo;
+	p.gecc = params.gecc;
+	p.mist = 0u;
 	p.clip = 0u;
 	p.mstate = OX9_M_NONE;
 	Ox9Surf s;
@@ -3937,6 +4325,64 @@ static __device__ unsigned int ox9AmbCorral(const Ox9AmbSample *sa, int ns, Ox9D
  * A = (i,j) (i,j+1) (i+1,j), B = (i+1,j+1) (i+1,j) (i,j+1), with edges
  * oriented as in ambHessian(); a triangle's weight is the value of its
  * nearest vertex (back_ambval()). */
+/* ambsupersamp() planning for record rec: how many more samples each
+ * division gets, from the differences between neighbours (getambdiffs()). */
+static __device__ void ox9AmbSuperPlan(unsigned int rec)
+{
+	const Ox9AmbRequest &q = params.amb_todo[rec];
+	float wt;
+	const int ns = ox9AmbDivisions(q.weight, q.level, wt);
+	Ox9AmbSample *sa = params.amb_samples + (size_t)rec * params.amb_ns * params.amb_ns;
+	int ok = 0;
+	for (int k = 0; k < ns * ns; k++) {
+		sa[k].nss = 0;
+		sa[k].e = 0.0f;
+		ok += sa[k].ok;
+	}
+	int cnt = (int)(params.ambssamp * wt + 0.5f);
+	if ((ok < ns * ns) | (ok < 64) | (cnt <= 8))
+		return;		/* soft failure, too few for super-sampling or not asked */
+	for (int i = 0; i < ns; i++)	/* sum squared neighbour differences */
+		for (int j = 0; j < ns; j++) {
+			Ox9AmbSample *ap = sa + i * ns + j;
+			const float b = bright(ap->v);
+			const int nb[3][2] = { { -ns, i > 0 }, { -1, j > 0 }, { -ns - 1, (i > 0) & (j > 0) } };
+			for (int n = 0; n < 3; n++) {
+				if (!nb[n][1])
+					continue;
+				const float b1 = bright(ap[nb[n][0]].v);
+				float d2 = b - b1;
+				d2 = b + b1 > 0.0f ? d2 * d2 / (b + b1) : 0.0f;
+				ap->e += d2;
+				ap[nb[n][0]].e += d2;
+			}
+		}
+	for (int i = 0; i < ns; i++)	/* correct for number of neighbours */
+		for (int j = 0; j < ns; j++) {
+			const int edges = (i == 0) + (i == ns - 1) + (j == 0) + (j == ns - 1);
+			if (edges == 2)
+				sa[i * ns + j].e *= 8.0f / 3.0f;
+			else if (edges == 1)
+				sa[i * ns + j].e *= 8.0f / 5.0f;
+		}
+	double e2rem = 0.0;
+	for (int k = ns * ns; k--; )
+		e2rem += sa[k].e;
+	Ox9Rng rng;
+	rng.init(rec, params.seed ^ 0x68e31da4u);
+	for (int k = 0; k < ns * ns; k++) {
+		if (e2rem <= OX9_FTINY)
+			return;		/* nothing left to do */
+		int nss = (int)(sa[k].e / e2rem * cnt + rng.uniform());
+		if (nss > cnt)
+			nss = cnt;
+		sa[k].nss = nss;
+		if (!(cnt -= nss))
+			return;
+		e2rem -= sa[k].e;
+	}
+}
+
 static __device__ void ox9AmbRowSums(unsigned int i, unsigned int rec)
 {
 	const Ox9AmbRequest &q = params.amb_todo[rec];

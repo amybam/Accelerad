@@ -21,6 +21,7 @@ OptiX SDK 9.0 and CUDA 13.2), which current drivers support.
 | P8 | Meshes, instances, `.cal` patterns and textures, `*func` and anisotropic materials, dielectric, antimatter, rtrace first-hit outputs | **done** |
 | P9 | Data arrays, pictures and text (`*data`, `*pict`, `*text`), `plasdata`/`metdata`/`transdata`, ambient files (`-af`) | **done** |
 | P10 | `BSDF` and `aBSDF` materials (Klems matrices and tensor trees) | **done** |
+| P11 | Participating media (`-me`, `-ma`, `-mg`, `-ms`, `mist`), `prism1`/`prism2`, `ashik2`, `-as` for cache records | **done**; photon maps (`-ap`, `-am`) left for a phase of their own |
 
 `rtrace -g+` computes direct lighting (`-ab 0`) on the GPU and matches `-g-`
 to about 1e-6 relative. With
@@ -48,9 +49,10 @@ What the GPU handles in P2:
 Ambient (P3), as `multambient()` and `doambient()` with `-aa 0`: `-ab`,
 `-ad` (with Radiance's weight-based reduction of the division count), `-av`,
 `-ae`/`-ai`/`-aE`/`-aI`, `-lw` and `-lr` (Russian roulette), `-I` and `-i`.
-Differences from the CPU: no super-sampling (`-as`; rtrace warns and
-computes as with `-as 0`, so use `-as 0` on the CPU for a like-for-like
-comparison) and no sample-collision test (`ambcollision()`). On a small
+Differences from the CPU: no super-sampling with `-aa 0` (`-as`; rtrace
+warns and computes as with `-as 0`, so use `-as 0` on the CPU for a
+like-for-like comparison; irradiance cache records are super-sampled since
+P11) and no sample-collision test (`ambcollision()`). On a small
 room, 100,000 `-ab 2 -ad 1024 -I` points take 2.3 s on an RTX 5070, about 64
 times one CPU core.
 
@@ -118,7 +120,7 @@ lookups, typically under 0.1%). rpict keeps the records for the following
 frames of a sequence. Differences from the CPU: records sit at different
 places (made per round, not per lookup); every covering record counts (no
 octree "good enough" cutoff); `-af` ambient files are read and written
-since P9 (see below); no `-as` super-sampling; at most 64 x 64 divisions per
+since P9 (see below); `-as` super-sampling since P11 (see below); at most 64 x 64 divisions per
 record; a record whose hemisphere is only partly sampled is kept with the
 smallest radii instead of being dropped. Against a 4096-division
 brute-force reference, the GPU cache's error is about the CPU cache's or
@@ -145,7 +147,7 @@ Scene features (P8):
   `.cal` BRDFs, called once per source sample as `dirbrdf()` does),
   `plastic2`, `metal2` and `trans2` (anisotropic, with orientation functions
   and `-ss` sampling), `dielectric` (Fresnel, transmission and its medium:
-  the extinction of the ray's own medium is applied over its length, as in
+  the ray's own medium is applied over its length, as in
   `rayparticipate()`), `interface`, and `antimatter` (clip sets as in
   `m_clip()`, up to 32 clipped modifiers per scene; more warn).
 - rtrace outputs of the first intersection: `-oL`, `-op`, `-oN`, `-on`
@@ -223,11 +225,49 @@ patch (8 s for the whole run against 6 minutes on the CPU), and tensor trees
   rfluxmtx's Shirley-Chiu bins (`h=sc`, genBSDF `-t3`/`-t4`) failed on the
   CPU and the GPU; `src/cal` no longer installs it over `src/util`'s copy.
 
-Not handled (rtrace warns "no GPU support for ..." and the object or
-modifier contributes nothing): `ashik2`, `mist`, `prism1` and `prism2`. A global medium (`-me`, `-ma`) is ignored with a
-warning. Ambient records are made in launches of their own, so their rays
-start outside any medium or clip set (only scenes with dielectric media or
-antimatter at ambient sample points are affected). Random sampling (rough
+Participating media (P11): every ray carries its medium (extinction,
+albedo, eccentricity and the mists with source lists it is in), starting
+from `-me`, `-ma` and `-mg`. `rayparticipate()` is applied over each ray's
+length, hit or miss: extinction (for shadow rays scaled by 1 - albedo),
+ambient in-scattering (albedo x `-av`) and, in a mist that names sources,
+`srcscatter()`: a stack entry that, when it is evaluated, sends shadow rays
+to those sources from `-ms`-spaced points along the ray (Heyney-Greenstein
+phase function), through the one `direct()` call site. `mist` changes the
+medium as `m_mist()` does, including a ray that started inside it and only
+learns so on leaving; up to 32 mists with source lists per scene (more
+warn and scatter no source light). Dielectrics use `-me`/`-ma` for the
+medium beyond them. rcontrib says, as on the CPU, that contributions do not
+support participating media (the GPU's coefficients include the
+extinction). Checked against the CPU: the global medium ray by ray (also
+through a dielectric), `-ab 1` totals, and mist means within their errors.
+
+Light-redirecting materials (P11): `prism1` and `prism2` as `m_direct()`:
+their function (coefficient and direction per projection, with `DxA`,
+`DyA`, `DzA` set towards the source aimed at next) sends rays on; the
+virtual sources Radiance makes for them at start-up are sampled like a
+mirror's. `ashik2` as `m_ashikhmin()` (Schlick Fresnel, `dirashik()`,
+`ashiksamp()`, orientation function). Checked ray by ray against the CPU
+(floor irradiance through both prism kinds, views of the panels and of
+`ashik2` surfaces) and sampled `ashik2` highlights by their means.
+
+Ambient super-sampling (P11, `-as`) for irradiance cache records, as
+`ambsupersamp()`: after a record's hemisphere is sampled, one launch
+estimates each division's variance from its neighbours (`getambdiffs()`)
+and shares out `-as` x weight more samples, a second takes them and
+averages them in (closest distance kept), before the record is reduced.
+The CPU skips super-sampling for any hemisphere with two neighbouring
+black samples: `getambdiffs()` divides 0 by 0 and the NaN makes every
+division's share zero. Ambient rays that reach a light source are black,
+so on the CPU `-as` does nothing for most records that see a source (88%
+of them in a sunlit scene). The GPU treats such a pair as no
+difference and super-samples as intended. Like-for-like comparisons need
+a scene where no ambient sample is black,
+where totals agree within 0.1%. With `-aa 0`, `-as` is still ignored.
+
+Not handled: photon maps (`-ap`, `-am`). Ambient
+records are made in launches of their own, so their rays start in the
+global medium and outside any clip set (only scenes with mists, dielectric
+media or antimatter at ambient sample points are affected). Random sampling (rough
 specular, `-dj`) uses a different generator from Radiance, so those values
 agree only statistically.
 
@@ -266,7 +306,7 @@ The first run after a new build or a driver update compiles the device
 programs for the GPU ("GPU programs" in the timing line); OptiX keeps the
 result in its disk cache (`%LOCALAPPDATA%\NVIDIA\OptixCache`), so later
 runs take 0.03 s. That cold compile has grown with the device code: about
-30 s when this note was first written, about 3 minutes after P9 and about 4.5 minutes after P10 (RTX
+30 s when this note was first written, about 3 minutes after P9, about 4.5 minutes after P10 and about 6 to 7 minutes after P11 (RTX
 5070, driver 610.88; one CPU core busy meanwhile). Benchmarks should report
 the cold run separately, and a release should warm the cache once after
 installation.

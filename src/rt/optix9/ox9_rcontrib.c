@@ -93,6 +93,8 @@ void contribOptix(const size_t width, const size_t height, const size_t ray_coun
 	if (!bins)
 		error(USER, "no modifiers to track");
 	ox9CheckSettings();
+	if (intens(cextinction) > FTINY)	/* raycontrib() says so when it meets one */
+		error(WARNING, "ray contribution calculation does not support participating media");
 
 	/* Bin programs */
 	mods = (Ox9Modifier *)calloc(nmods, sizeof(Ox9Modifier));

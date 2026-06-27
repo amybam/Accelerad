@@ -22,6 +22,7 @@ typedef struct {
 	OptixTraversableHandle top;	/* 0 for an empty scene */
 	int source_count;
 	int lamb;
+	int scatter_mat;
 	void **hit_ro;			/* host: OBJREC *, r->ro of a hit on each object (Ox9RayData.hit_obj) */
 	size_t hit_ro_count;
 } Ox9Scene;

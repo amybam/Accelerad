@@ -226,6 +226,13 @@ static void sampleLaunches(Ox9Pipeline *pipe, const Ox9LaunchParams *base, CUdev
 		p.amb_done_base = off * ns2;
 		p.seed = seed ^ (off / chunk + 1u) * 0x27d4eb2fu;	/* the same for collect and make */
 		timedLaunch(pipe, &p, ns2, n, collect ? &amb.t_collect : &amb.t_sample);
+		if (!collect && ambssamp > 0 && ns2 >= 64u) {	/* ambsupersamp() */
+			Ox9LaunchParams q = p;	/* the same seed: it also gives each record its axes */
+			q.amb_mode = OX9_AMB_SSPLAN;
+			timedLaunch(pipe, &q, n, 1u, &amb.t_sample);
+			q.amb_mode = OX9_AMB_SSAMPLE;
+			timedLaunch(pipe, &q, ns2, n, &amb.t_sample);
+		}
 		if (!collect) {
 			p.amb_rows = (Ox9AmbRow *)amb.rows.ptr;
 			p.amb_mode = OX9_AMB_ROWS;

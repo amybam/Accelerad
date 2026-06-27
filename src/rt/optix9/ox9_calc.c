@@ -47,7 +47,7 @@ typedef struct {
 	const char *what;		/* the modifier, for messages */
 	Ox9Code *code;
 	OBJREC *fobj;			/* arg(n) reads its real arguments; NULL in rcontrib's world context */
-	int brdf;				/* NxP ... CbP are channels */
+	int brdf;				/* 1: NxP ... CbP are channels (m_brdf()); 2: DxA, DyA, DzA (m_direct()) */
 	jmp_buf *fail;			/* warn and return here instead of stopping, if set */
 	VARDEF *def[MAXDEFS];	/* variables and functions used */
 	int is_func[MAXDEFS];
@@ -129,18 +129,20 @@ static int findLibrary(const char *name)
 	return -1;
 }
 
-/* The channel of a variable m_brdf.c sets (setbrdfunc()), or 0. */
-static int brdfChannel(const char *name)
+/* The channel of a variable m_brdf.c sets (setbrdfunc(), mode 1) or
+ * m_direct.c sets (redirect(), mode 2), or 0. */
+static int brdfChannel(const char *name, int mode)
 {
-	static const struct { const char *name; int chan; } vars[] = {
-		{ "NxP", OX9_CHAN_NXP }, { "NyP", OX9_CHAN_NYP }, { "NzP", OX9_CHAN_NZP },
-		{ "RdotP", OX9_CHAN_RDOTP }, { "CrP", OX9_CHAN_CRP }, { "CgP", OX9_CHAN_CGP },
-		{ "CbP", OX9_CHAN_CBP },
+	static const struct { const char *name; int chan, mode; } vars[] = {
+		{ "NxP", OX9_CHAN_NXP, 1 }, { "NyP", OX9_CHAN_NYP, 1 }, { "NzP", OX9_CHAN_NZP, 1 },
+		{ "RdotP", OX9_CHAN_RDOTP, 1 }, { "CrP", OX9_CHAN_CRP, 1 }, { "CgP", OX9_CHAN_CGP, 1 },
+		{ "CbP", OX9_CHAN_CBP, 1 },
+		{ "DxA", OX9_CHAN_DXA, 2 }, { "DyA", OX9_CHAN_DYA, 2 }, { "DzA", OX9_CHAN_DZA, 2 },
 	};
 	size_t n = strcspn(name, "`");	/* the name without its context */
 	int i;
 	for (i = 0; i < (int)(sizeof(vars) / sizeof(vars[0])); i++)
-		if (strlen(vars[i].name) == n && !strncmp(name, vars[i].name, n))
+		if (vars[i].mode == mode && strlen(vars[i].name) == n && !strncmp(name, vars[i].name, n))
 			return vars[i].chan;
 	return 0;
 }
@@ -284,7 +286,7 @@ static void compileExpr(Compiler *k, EPNODE *ep)
 		VARDEF *dp = ep->v.ln;
 		EPNODE *rhs;
 		int ch;
-		if (k->brdf && (ch = brdfChannel(dp->name)) > 0) {
+		if (k->brdf && (ch = brdfChannel(dp->name, k->brdf)) > 0) {
 			emit(k->code, OX9_OP_CHAN, ch, 0, 0.0);
 			return;
 		}

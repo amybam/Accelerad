@@ -40,6 +40,7 @@
 #include "func.h"
 #include "ox9_scene.h"
 #include "ox9_calc.h"
+#include "pmap.h"
 #include "data.h"
 #include "font.h"
 #include "bsdf.h"
@@ -143,6 +144,8 @@ typedef struct {
 	int generic_sky;		/* compile the sky functions too (ox9_calc.c tests) */
 	OBJECT clipmods[32];	/* modifiers antimatter clips: bit i is clipmods[i] */
 	int nclip;
+	unsigned int *srcmist;	/* per source: bits of the mists that name it (Ox9Source.mist) */
+	int nmist;				/* mists with source lists so far */
 	Ox9Array sources;		/* Ox9Source */
 	Ox9Array sets;			/* Ox9GeomSet */
 	Ox9Array places;		/* Ox9Placement */
@@ -762,6 +765,55 @@ static int getAlternate(Ox9SceneBuild *b, OBJREC *m)
 	return getShader(b, lastmod(objndx(m), m->oargs.sarg[0]));
 }
 
+/* srcmatch() in m_mist.c: does id name source sp (relays as a>b)? */
+static int mistSourceMatch(const SRCREC *sp, const char *id)
+{
+	const char *cp;
+	while ((cp = strchr(id, '>')) != NULL) {
+		if (!(sp->sflags & SVIRTUAL) || sp->so == NULL)
+			return 0;
+		if (strncmp(id, sp->so->oname, cp - id) || sp->so->oname[cp - id])
+			return 0;
+		id = cp + 1;
+		sp = source + sp->sa.sv.sn;
+	}
+	if (sp->sflags & SVIRTUAL || sp->so == NULL)
+		return 0;
+	return !strcmp(id, sp->so->oname);
+}
+
+/* m_mist()'s source list: a bit for the mist, set in the sources it names. */
+static unsigned int mistBit(Ox9SceneBuild *b, OBJREC *m)
+{
+	unsigned int bit = 0u;
+	int i, j;
+	for (j = 0; j < m->oargs.nsargs; j++) {
+		i = nsources;		/* look up each source id */
+		while (i--)
+			if (mistSourceMatch(source + i, m->oargs.sarg[j]))
+				break;
+		if (i < 0) {
+			sprintf(errmsg, "unknown source \"%s\"", m->oargs.sarg[j]);
+			objerror(m, WARNING, errmsg);
+			continue;
+		}
+		if (!bit) {
+			if (b->nmist == 32) {
+				objerror(m, WARNING, "more than 32 mists with source lists on the GPU; "
+					"no source scattering in this one");
+				return 0u;
+			}
+			bit = 1u << b->nmist++;
+		}
+		if (b->srcmist[i] & bit) {
+			sprintf(errmsg, "duplicate source \"%s\"", m->oargs.sarg[j]);
+			objerror(m, WARNING, errmsg);
+		}
+		b->srcmist[i] |= bit;
+	}
+	return bit;
+}
+
 static int getMaterial(Ox9SceneBuild *b, OBJREC *m)
 {
 	const OBJECT on = objndx(m);
@@ -871,6 +923,12 @@ static int getMaterial(Ox9SceneBuild *b, OBJREC *m)
 		if (nf != 8)
 			objerror(m, USER, "bad arguments");
 		break;
+	case MAT_MIST:		/* m_mist(): func2 its bit for source lists, func3 the number of reals */
+		if (nf > 7)
+			objerror(m, USER, "bad arguments");
+		x.func2 = (int)mistBit(b, m);
+		x.func3 = nf;
+		break;
 	case MAT_CLIP:		/* m_clip(): the bits of the modifiers it clips */
 		{
 			OBJECT mod;
@@ -891,6 +949,24 @@ static int getMaterial(Ox9SceneBuild *b, OBJREC *m)
 				3 + hasthick, 0, NULL, 0, 0, 1);
 			x.data = addBsdf(b, loadBSDF(m->oargs.sarg[hasthick]));
 		}
+		if (x.func < 0)
+			x.flags |= OX9_MF_UNHANDLED;
+		break;
+	case MAT_DIRECT1:	/* m_direct(): func gives coefficient and direction per projection */
+	case MAT_DIRECT2:
+		{
+			const int np = m->otype == MAT_DIRECT1 ? 1 : 2;
+			x.func = calcFunction(b, m, np == 1 ? getfunc(m, 4, 0xf, 1) : getfunc(m, 8, 0xff, 1),
+				4 * np, 2, NULL, 0, 0, 1);
+		}
+		if (x.func < 0)
+			x.flags |= OX9_MF_UNHANDLED;
+		nf = 0;
+		break;
+	case MAT_ASHIKHMIN:	/* m_ashikhmin(): func is the orientation vector */
+		if (nf != 8)
+			objerror(m, USER, "bad number of real arguments");
+		x.func = calcFunction(b, m, getfunc(m, 3, 0x7, 1), 3, 0, NULL, 0, 0, 1);
 		if (x.func < 0)
 			x.flags |= OX9_MF_UNHANDLED;
 		break;
@@ -1500,6 +1576,8 @@ static void addSources(Ox9SceneBuild *b)
 		}
 		x.robj = objndx(s->so);
 		x.cmod = ox9TrackedModifier && s->so->omod != OVOID ? ox9TrackedModifier(s->so->omod) : -1;
+		x.mist = b->srcmist[sn];
+		x.pn = (s->sflags & SVIRTUAL) ? s->sa.sv.pn : 0;
 		if (x.obj < 0 && !((s->sflags & SDISTANT) && !(s->sflags & SVIRTUAL)))
 			objerror(s->so, WARNING, "light source surface has no GPU geometry");
 		*(Ox9Source *)arrayAdd(&b->sources) = x;
@@ -1574,10 +1652,11 @@ void ox9SceneBuild(Ox9Context *ctx, Ox9Scene *scene)
 	arrayInit(&b.instances, sizeof(Ox9Instance));
 	loadInstances(0, nsceneobjs, 0);	/* adds objects: before the tables below */
 	findClipped(&b);
+	b.srcmist = (unsigned int *)calloc(nsources + 1, sizeof(unsigned int));
 	b.mat_of = (int *)malloc(sizeof(int) * (nobjects + 1));
 	b.func_of = (int *)malloc(sizeof(int) * (nobjects + 1));
 	b.obj_of = (int *)malloc(sizeof(int) * (nobjects + 1));
-	if (!b.mat_of || !b.func_of || !b.obj_of)
+	if (!b.mat_of || !b.func_of || !b.obj_of || !b.srcmist)
 		error(SYSTEM, "out of memory in ox9 scene translation");
 	for (on = 0; on <= nobjects; on++) {
 		b.mat_of[on] = b.func_of[on] = -3;
@@ -1594,6 +1673,13 @@ void ox9SceneBuild(Ox9Context *ctx, Ox9Scene *scene)
 	xfIdentity(&ident);
 	placeRange(&b, NULL, 0, nsceneobjs, &ident, 1, -1, NULL, 0);	/* placement 0: the scene */
 	addSources(&b);
+	{				/* srcscatter() runs as a material */
+		Ox9Material *x = (Ox9Material *)arrayAdd(&b.materials);
+		memset(x, 0, sizeof(*x));
+		x->type = OX9_MAT_SCATTER;
+		x->func = x->func2 = x->func3 = x->data = x->alt = x->alt2 = x->mods = -1;
+		scene->scatter_mat = (int)b.materials.count - 1;
+	}
 
 	for (i = 0; i < NUMOTYPE; i++)
 		if (b.unhandled[i]) {
@@ -1737,6 +1823,7 @@ void ox9SceneBuild(Ox9Context *ctx, Ox9Scene *scene)
 	free(b.mat_of);
 	free(b.func_of);
 	free(b.obj_of);
+	free(b.srcmist);
 }
 
 void ox9SceneParams(const Ox9Scene *scene, Ox9LaunchParams *params)
@@ -1758,6 +1845,7 @@ void ox9SceneParams(const Ox9Scene *scene, Ox9LaunchParams *params)
 	params->sources = (const Ox9Source *)scene->sources.ptr;
 	params->source_count = scene->source_count;
 	params->lamb = scene->lamb;
+	params->scatter_mat = scene->scatter_mat;
 }
 
 /* Radiance settings shared by all launches (from ray.h globals). */
@@ -1773,11 +1861,23 @@ void ox9SettingsParams(Ox9LaunchParams *params)
 	params->specjitter = (float)specjitter;
 	params->dstrsrc = (float)dstrsrc;
 	params->srcsizerat = (float)srcsizerat;
+	params->cext.x = colval(cextinction, RED);	/* the participating medium (-me, -ma, -mg, -ms) */
+	params->cext.y = colval(cextinction, GRN);
+	params->cext.z = colval(cextinction, BLU);
+	params->albedo.x = colval(salbedo, RED);
+	params->albedo.y = colval(salbedo, GRN);
+	params->albedo.z = colval(salbedo, BLU);
+	params->gecc = (float)seccg;
+	params->ssampdist = (float)ssampdist;
+	params->mist_amb.x = colval(ambval, RED);
+	params->mist_amb.y = colval(ambval, GRN);
+	params->mist_amb.z = colval(ambval, BLU);
 	/* -u+: new random numbers each run, from the generator Radiance seeded with the time */
 	params->seed = rand_samp ? ((unsigned int)random() << 16) ^ (unsigned int)random() ^ 0x9e3779b9u : 0x9e3779b9u;
 	params->max_rays = 1u << 20;
 	params->ambounce = ambounce;
 	params->ambdiv = ambdiv;
+	params->ambssamp = ambacc > FTINY ? ambssamp : 0;	/* super-sampling of cache records only */
 	if (ambacc > FTINY && ambounce > 0 && ambdiv > 0) {	/* irradiance cache */
 		params->ambacc = (float)ambacc;
 		params->minarad = (float)minarad;
@@ -1806,13 +1906,14 @@ void ox9SettingsParams(Ox9LaunchParams *params)
 
 void ox9CheckSettings(void)
 {
+	if (photonMapping)
+		error(WARNING, "the OptiX 9 backend does not use photon maps (-ap); "
+			"use -g- for them");
 	if (ambounce > 0 && ambdiv > 0) {
-		if (ambssamp > 0)
-			error(WARNING, "the OptiX 9 backend does not super-sample the ambient "
-				"hemisphere; results are as with -as 0");
+		if (ambssamp > 0 && ambacc <= FTINY)
+			error(WARNING, "the OptiX 9 backend super-samples only irradiance cache "
+				"records (-aa > 0); with -aa 0 results are as with -as 0");
 	}
-	if (intens(cextinction) > FTINY)
-		error(WARNING, "the OptiX 9 backend has no global medium; -me and -ma ignored");
 }
 
 void ox9TracePipeline(Ox9Context *ctx, Ox9Pipeline *pipe)
