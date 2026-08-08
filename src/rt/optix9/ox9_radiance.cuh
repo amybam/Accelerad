@@ -153,6 +153,7 @@ struct Ox9Ray {
 	float rmax;		/* maximum distance, 0 for none */
 	float dist;		/* summed rot of the ancestors (raydist(r, PRIMARY) minus rot) */
 	int crtype;		/* cumulative ray type */
+	int rtype;		/* this ray's own type (srcRayInPmap()) */
 	int rlvl;		/* reflection level */
 	int rsrc;		/* source aimed at, -1 for none */
 	int lengthen;	/* add this ray's distance to the root's effective length */
@@ -320,6 +321,7 @@ static __device__ bool ox9Spawn(Ox9Tracer &T, const Ox9Ray &p, const Ox9Surf &s,
 		c.rmax = p.rmax <= OX9_FTINY ? 0.0f : p.rmax - s.rot;
 	}
 	c.crtype = p.crtype | rt;
+	c.rtype = rt;
 	c.weight = p.weight * rw;
 	c.dist = p.dist + s.rot;
 	c.lengthen = 0;
@@ -335,6 +337,9 @@ static __device__ bool ox9Spawn(Ox9Tracer &T, const Ox9Ray &p, const Ox9Surf &s,
 	c.weight *= ox9ExtinctEstimate(p.cext, s.rot);
 	if (c.weight <= 0.0f)
 		return false;
+	if (params.pmap_on && (p.crtype & OX9_AMBIENT) && !(c.crtype & OX9_SHADOW) &&
+			(params.pmap_caustic.photons || rt != OX9_TRANS))
+		return false;	/* ambient in photon map */
 	if (!(c.crtype & OX9_SHADOW)) {
 		if ((params.maxdepth <= 0) & (rc != NULL)) {	/* Russian roulette */
 			if ((params.maxdepth < 0) & (c.rlvl > -params.maxdepth))
@@ -386,6 +391,12 @@ static __device__ float3 ox9Participate(Ox9Tracer &T, const Ox9Ray &r, float rot
 		ox9Push(T, q);
 	}
 	return ce;
+}
+
+/* ambRayInPmap(): an ambient path the photon maps already account for */
+static __forceinline__ __device__ bool ox9AmbRayInPmap(const Ox9Ray &r)
+{
+	return params.pmap_on && (r.crtype & OX9_AMBIENT) && ((params.ambounce < 0) | (r.rlvl > 1));
 }
 
 /* raytrans(): continue the ray through the surface unchanged. */
@@ -1266,8 +1277,10 @@ static __device__ int ox9ShadeLight(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, c
 	const bool shadow = r.crtype & OX9_SHADOW;
 	const bool glowlimit = m.type == OX9_MAT_GLOW && m.arg[3] >= -OX9_FTINY;
 						/* check for over-counting (badcomponent) */
-	if ((r.crtype & (OX9_AMBIENT | OX9_SPECULAR)) &&
-			!(shadow || s.rod < 0.0f || (glowlimit && s.rot > m.arg[3]))) {
+	if ((params.pmap_srcskip && (r.crtype & (OX9_AMBIENT | OX9_SHADOW)) &&	/* srcRayInPmap() */
+			(r.rtype & (OX9_TRANS | OX9_REFRACTED))) ||
+			((r.crtype & (OX9_AMBIENT | OX9_SPECULAR)) &&
+			!(shadow || s.rod < 0.0f || (glowlimit && s.rot > m.arg[3])))) {
 		s.nocontrib = 1;
 		return -1;
 	}
@@ -1329,7 +1342,8 @@ struct Ox9NormDat {
 #define OX9_FRESTHRESH	0.017999f
 
 /* dirnorm(): coefficient of a source sample (direction ldir, solid angle omega). */
-static __device__ float3 ox9DirNorm(const Ox9NormDat &np, const float3 &rdir, const float3 &ldir, float omega)
+static __device__ float3 ox9DirNorm(const Ox9NormDat &np, const float3 &rdir, const float3 &ldir, float omega,
+	bool pmskip)
 {
 	float3 cval = f3(0.0f);
 	const float ldot = dot(np.pnorm, ldir);
@@ -1345,6 +1359,8 @@ static __device__ float3 ox9DirNorm(const Ox9NormDat &np, const float3 &rdir, co
 		cval += np.mcolor * (ldot * omega * lrdiff * (1.0f / OX9_PI));
 	if (ldot < -OX9_FTINY && ltdiff > OX9_FTINY)
 		cval += np.mcolor * (-ldot * omega * ltdiff * (1.0f / OX9_PI));
+	if (pmskip)
+		return cval;	/* specular already in photon map */
 	if (ldot > OX9_FTINY && (np.specfl & (OX9_SP_REFL | OX9_SP_PURE)) == OX9_SP_REFL) {
 		float dtmp = np.alpha2;
 		if (np.specfl & OX9_SP_FLAT)
@@ -1619,7 +1635,8 @@ struct Ox9BrdfDat {
 };
 
 /* dirbrdf() */
-static __device__ float3 ox9DirBrdf(const Ox9BrdfDat &np, const Ox9Ray &r, const Ox9Surf &s, const float3 &ldir, float omega)
+static __device__ float3 ox9DirBrdf(const Ox9BrdfDat &np, const Ox9Ray &r, const Ox9Surf &s, const float3 &ldir, float omega,
+	bool pmskip)
 {
 	float3 cval = f3(0.0f);
 	const float ldot = dot(np.pnorm, ldir);
@@ -1631,7 +1648,7 @@ static __device__ float3 ox9DirBrdf(const Ox9BrdfDat &np, const Ox9Ray &r, const
 		cval += np.rdiff * (ldot * omega * (1.0f / OX9_PI));
 	else
 		cval += np.tdiff * (-ldot * omega * (1.0f / OX9_PI));
-	if (ldot > 0.0f ? np.rspec <= OX9_FTINY : np.tspec <= OX9_FTINY)
+	if ((ldot > 0.0f ? np.rspec <= OX9_FTINY : np.tspec <= OX9_FTINY) || pmskip)
 		return cval;	/* diffuse only */
 	const Ox9Function &f = params.functions[np.func];
 	Ox9CalcRay c;
@@ -1699,13 +1716,13 @@ static __forceinline__ __device__ float ox9Schlick(float dprod)
 }
 
 /* dirashik() */
-static __device__ float3 ox9DirAshik(const Ox9AshikDat &np, const Ox9Ray &r, const float3 &ldir, float omega)
+static __device__ float3 ox9DirAshik(const Ox9AshikDat &np, const Ox9Ray &r, const float3 &ldir, float omega, bool pmskip)
 {
 	const float ldot = dot(np.pnorm, ldir);
 	if (ldot < 0.0f)
 		return f3(0.0f);	/* wrong side */
 	float3 cval = np.mcolor * (ldot * omega * (1.0f / OX9_PI) * (1.0f - ox9Schlick(ldot)));
-	if (!(np.specfl & OX9_SP_REFL))
+	if (!(np.specfl & OX9_SP_REFL) || pmskip)
 		return cval;
 	float3 h = ldir - r.dir;	/* half vector */
 	normalizeLen(h);
@@ -1723,7 +1740,7 @@ static __device__ float3 ox9DirAshik(const Ox9AshikDat &np, const Ox9Ray &r, con
 }
 
 /* diraniso() */
-static __device__ float3 ox9DirAniso(const Ox9AnisoDat &np, const Ox9Ray &r, const float3 &ldir, float omega)
+static __device__ float3 ox9DirAniso(const Ox9AnisoDat &np, const Ox9Ray &r, const float3 &ldir, float omega, bool pmskip)
 {
 	float3 cval = f3(0.0f);
 	const float ldot = dot(np.pnorm, ldir);
@@ -1733,6 +1750,8 @@ static __device__ float3 ox9DirAniso(const Ox9AnisoDat &np, const Ox9Ray &r, con
 		cval += np.mcolor * (ldot * omega * np.rdiff * (1.0f / OX9_PI));
 	if ((ldot < -OX9_FTINY) & (np.tdiff > OX9_FTINY))
 		cval += np.mcolor * (-ldot * omega * np.tdiff * (1.0f / OX9_PI));
+	if (pmskip)
+		return cval;	/* specular accounted for in photon map */
 	if (ldot > OX9_FTINY && (np.specfl & OX9_SP_REFL)) {
 		float au2, av2;
 		au2 = av2 = (np.specfl & OX9_SP_FLAT) ? omega * (0.25f / OX9_PI) : 0.0f;
@@ -1922,7 +1941,8 @@ static __device__ __noinline__ bool ox9BsdfDirectSpecular(float3 &cval, const fl
 }
 
 /* dir_bsdf(), dir_brdf() and dir_btdf() */
-static __device__ __noinline__ float3 ox9DirBsdf(const Ox9BsdfDat &np, const float3 &ldir, float omega, Ox9Rng &rng)
+static __device__ __noinline__ float3 ox9DirBsdf(const Ox9BsdfDat &np, const float3 &ldir, float omega, Ox9Rng &rng,
+	bool pmskip)
 {
 	float3 cval = f3(0.0f), ctmp;
 	const float ldot = dot(np.pnorm, ldir);
@@ -1938,8 +1958,8 @@ static __device__ __noinline__ float3 ox9DirBsdf(const Ox9BsdfDat &np, const flo
 		cval += np.rdiff * (ldot * omega * (1.0f / OX9_PI));
 	if (ldot < 0 && bright(np.tdiff) > OX9_FTINY)		/* diffuse transmission */
 		cval += np.tdiff * (-ldot * omega * (1.0f / OX9_PI));
-	if (!ox9BsdfDirectSpecular(ctmp, ldir, omega, np, rng))
-		return cval;
+	if (pmskip || !ox9BsdfDirectSpecular(ctmp, ldir, omega, np, rng))
+		return cval;	/* (specular already in photon map) */
 	if (ldot < 0)		/* pattern for specular transmission */
 		cval += ctmp * np.pcol * (-ldot * omega);
 	else
@@ -1977,12 +1997,13 @@ struct Ox9DirDat {
 static __device__ float3 ox9DirCoef(const Ox9DirDat &d, const Ox9Ray &r, const Ox9Surf &s, const float3 &ldir, float dom,
 	Ox9Rng &rng)
 {
+	const bool pm = ox9AmbRayInPmap(r);
 	switch (d.kind) {
-	case OX9_DIR_NORMAL: return ox9DirNorm(d.n, r.dir, ldir, dom);
-	case OX9_DIR_BRDF: return ox9DirBrdf(d.b, r, s, ldir, dom);
-	case OX9_DIR_ANISO: return ox9DirAniso(d.a, r, ldir, dom);
-	case OX9_DIR_BSDF: return ox9DirBsdf(d.d, ldir, dom, rng);
-	case OX9_DIR_ASHIK: return ox9DirAshik(d.as, r, ldir, dom);
+	case OX9_DIR_NORMAL: return ox9DirNorm(d.n, r.dir, ldir, dom, pm);
+	case OX9_DIR_BRDF: return ox9DirBrdf(d.b, r, s, ldir, dom, pm);
+	case OX9_DIR_ANISO: return ox9DirAniso(d.a, r, ldir, dom, pm);
+	case OX9_DIR_BSDF: return ox9DirBsdf(d.d, ldir, dom, rng, pm);
+	case OX9_DIR_ASHIK: return ox9DirAshik(d.as, r, ldir, dom, pm);
 	case OX9_DIR_SCATTER: {
 		float p = 1.0f;		/* P(theta) */
 		if (r.gecc > OX9_FTINY) {
@@ -2040,6 +2061,7 @@ static __device__ void ox9Direct(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf &s
 			sr.rmax = 0.0f;
 			sr.dist = r.dist + s.rot;
 			sr.crtype = scatter ? OX9_SHADOW : r.crtype | OX9_SHADOW;
+			sr.rtype = OX9_SHADOW;
 			sr.rlvl = scatter ? 0 : r.rlvl + 1;
 			sr.rsrc = sn;
 			sr.lengthen = 0;
@@ -2348,6 +2370,7 @@ static __device__ void ox9PushHemi(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf 
 	h.rmax = 0.0f;
 	h.dist = r.dist + s.rot;
 	h.crtype = r.crtype;
+	h.rtype = r.rtype;
 	h.rlvl = r.rlvl;
 	h.rsrc = -1;
 	h.lengthen = 0;
@@ -2402,12 +2425,125 @@ static __device__ void ox9AmbientCached(Ox9Tracer &T, const Ox9Ray &e)
 	ox9PushHemi(T, e, s, e.dir, e.coef * (1.0f / (float)(n * n)), n, e.weight * OX9_AVGREFL);
 }
 
+/* ---- Photon maps (pmapkdt.c, pmutil.c, pmapamb.c) ---- */
+
+struct Ox9PhotonQ {
+	float d2;
+	int idx;
+};
+
+/* kdT_FindNearest() (k > 0: the k nearest photons, a max-heap in sq, as
+ * many as found returned) or kdT_Find1Nearest() (k == 0: the nearest, its
+ * index returned, -1 for none), walked in the same order without recursion.
+ * Photons whose normal faces away from nrm are skipped, with Radiance's
+ * random tolerance. */
+static __device__ __noinline__ int ox9FindPhotons(const Ox9PhotonMap &pm, const float3 &pos, const float3 &nrm,
+	Ox9Rng &rng, int k, Ox9PhotonQ *sq, float &maxDist2)
+{
+	struct Frame { unsigned int node; float d; int phase; } stack[40];
+	const unsigned int n = pm.count;
+	int sp = 0, tail = 0, best = -1;
+	stack[sp++] = { 1u, 0.0f, 0 };
+	while (sp > 0) {
+		Frame &f = stack[sp - 1];
+		const Ox9Photon &p = pm.photons[f.node - 1];
+		if (f.phase == 0) {			/* near side first */
+			const int discr = (p.bits >> 24) & 3;
+			f.d = (discr == 0 ? pos.x - p.pos.x : discr == 1 ? pos.y - p.pos.y : pos.z - p.pos.z);
+			f.phase = 1;
+			const unsigned int c = f.node << 1;
+			if (f.d < 0.0f ? c <= n : c < n)
+				stack[sp++] = { f.d < 0.0f ? c : c + 1, 0.0f, 0 };
+			continue;
+		}
+		if (f.phase == 1) {			/* far side if within the search radius */
+			f.phase = 2;
+			const unsigned int c = f.node << 1;
+			if (f.d * f.d < maxDist2 && (f.d < 0.0f ? c < n : c <= n))
+				stack[sp++] = { f.d < 0.0f ? c + 1 : c, 0.0f, 0 };
+			continue;
+		}
+		const int idx = (int)f.node - 1;	/* this photon */
+		sp--;
+		const float ndot = nrm.x * (float)(signed char)(p.bits & 0xff) +
+			nrm.y * (float)(signed char)((p.bits >> 8) & 0xff) + nrm.z * (float)(signed char)((p.bits >> 16) & 0xff);
+		const float3 dv = pos - p.pos;
+		const float d2 = dot(dv, dv);
+		if (k == 0) {
+			if (d2 < maxDist2 && ndot > 0.02f * 127.0f * rng.uniform()) {
+				maxDist2 = d2;
+				best = idx;
+			}
+			continue;
+		}
+		if (ndot <= 0.02f * 127.0f * rng.uniform())
+			continue;		/* normal faces away */
+		if (!(d2 < maxDist2))
+			continue;
+		int i, j;
+		if (tail < k) {		/* queue not full: append and restore the heap */
+			i = ++tail;
+			while (i > 1 && sq[(i >> 1) - 1].d2 <= d2) {
+				sq[i - 1] = sq[(i >> 1) - 1];
+				i >>= 1;
+			}
+			sq[--i] = { d2, idx };
+			if (tail >= k)
+				maxDist2 = sq[0].d2;
+		} else {			/* full: replace the furthest */
+			i = 1;
+			while (i <= k >> 1) {
+				j = i << 1;
+				if (j < k && sq[j - 1].d2 < sq[j].d2)
+					j++;
+				if (d2 >= sq[j - 1].d2)
+					break;
+				sq[i - 1] = sq[j - 1];
+				i = j;
+			}
+			sq[--i] = { d2, idx };
+			maxDist2 = sq[0].d2;
+		}
+	}
+	return k == 0 ? best : tail;
+}
+
+/* photonDensity() without bias compensation, or photonPreCompDensity():
+ * irradiance (over pi) at pos with surface normal nrm. */
+static __device__ __noinline__ float3 ox9PhotonIrrad(const Ox9PhotonMap &pm, const float3 &pos, const float3 &nrm, Ox9Rng &rng)
+{
+	float3 irrad = f3(0.0f);
+	if (!pm.photons || !pm.count)
+		return irrad;
+	if (pm.type == OX9_PMAP_PRECOMP) {	/* find1Photon() */
+		float maxDist2 = params.pmap_cusize;
+		const int i = ox9FindPhotons(pm, pos, nrm, rng, 0, NULL, maxDist2);
+		return i >= 0 ? pm.photons[i].flux : irrad;
+	}
+	Ox9PhotonQ sq[OX9_PMAP_QMAX];
+	float maxDist2 = pm.maxdist2;
+	const int tail = ox9FindPhotons(pm, pos, nrm, rng, pm.qlen, sq, maxDist2);
+	if (tail < 2)
+		return irrad;	/* need at least 2 photons */
+	float r2 = tail > 2 ? fmaxf(sq[1].d2, sq[2].d2) : sq[1].d2;
+	r2 = 0.25f * (maxDist2 + r2 + 2.0f * sqrtf(maxDist2 * r2));	/* between the furthest two */
+	for (int i = 1; i < tail; i++)	/* skip the extra photon */
+		irrad += pm.photons[sq[i].idx].flux;
+	return irrad * (1.0f / (OX9_PI * OX9_PI * r2));
+}
+
 /* multambient(): add the ambient value times acol, from the irradiance
  * cache (-aa > 0), from a sampled hemisphere (doambient() without storage,
  * -aa 0) or from -av (dumbamb). A hemisphere is pushed as one stack entry;
  * ox9AmbientSample() spawns its rays. */
 static __device__ void ox9Ambient(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf &s, float3 acol, float3 normal)
 {
+	if (params.pmap_amb.photons && ((r.adepth > 0) | (params.ambounce < 0))) {	/* ambPmap() */
+		ox9AddValue(T, r.mstate, r.coef * acol * ox9PhotonIrrad(params.pmap_amb, s.rop, s.ron, T.rng));
+		return;
+	}
+	if (params.pmap_caustic.photons && ((r.adepth == 0) | !params.pmap_amb.photons))	/* ambPmapCaustic() */
+		ox9AddValue(T, r.mstate, r.coef * acol * ox9PhotonIrrad(params.pmap_caustic, s.rop, s.ron, T.rng));
 	if ((params.ambdiv > 0) & (r.adepth < params.ambounce) &&
 			!(s.obj >= 0 && (params.objects[s.obj].flags & OX9_OF_AMBEXCL)) &&
 			bright(acol) > OX9_FTINY) {
@@ -2723,6 +2859,8 @@ static __device__ void ox9ShadeNormal(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s,
 /* m_glass(): thin glass. arg[3] holds the refractive index. */
 static __device__ void ox9ShadeGlass(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m)
 {
+	if (ox9AmbRayInPmap(r))
+		return;		/* refracted ambient ray accounted for in photon map */
 	const bool shadow = r.crtype & OX9_SHADOW;
 	const float rindex = m.arg[3];
 	if (!params.backvis && s.rod <= 0.0f) {
@@ -3526,6 +3664,11 @@ static __device__ void ox9ShadeBsdf(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, c
 
 static __device__ void ox9ShadeDielectric(Ox9Tracer &T, Ox9Ray r, Ox9Surf &s, const Ox9Material &m, bool self)
 {
+	if (ox9AmbRayInPmap(r)) {	/* refracted ambient ray accounted for in photon map */
+		if (self)
+			ox9Participate(T, r, s.rot);
+		return;
+	}
 	int hastexture = ox9HasTexture(s) ? 1 : 0;
 	float3 dnorm;
 	float cos1;
@@ -4097,7 +4240,7 @@ static __device__ Ox9Ray ox9PrimaryRay(float3 org, float3 dir, float rmax, bool 
 	r.weight = 1.0f;
 	r.rmax = rmax;
 	r.dist = 0.0f;
-	r.crtype = OX9_PRIMARY;
+	r.crtype = r.rtype = OX9_PRIMARY;
 	r.rlvl = 0;
 	r.rsrc = -1;
 	r.lengthen = 1;
@@ -4142,7 +4285,7 @@ static __device__ bool ox9AmbSampleRay(Ox9Tracer &T, unsigned int rec, unsigned 
 	p.weight = q.weight;
 	p.rmax = 0.0f;
 	p.dist = 0.0f;
-	p.crtype = q.crtype;
+	p.crtype = p.rtype = q.crtype;
 	p.rlvl = q.rlvl;
 	p.rsrc = -1;
 	p.adepth = q.level + 1;	/* rdepth++ before makeambient() */

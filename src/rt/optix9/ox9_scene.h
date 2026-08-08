@@ -23,6 +23,9 @@ typedef struct {
 	int source_count;
 	int lamb;
 	int scatter_mat;
+	Ox9Buffer pmap_photons[2];	/* photon maps: ambPmap()'s and the caustic one */
+	Ox9PhotonMap pmaps[2];
+	int pmap_on, pmap_srcskip;
 	void **hit_ro;			/* host: OBJREC *, r->ro of a hit on each object (Ox9RayData.hit_obj) */
 	size_t hit_ro_count;
 } Ox9Scene;

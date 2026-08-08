@@ -409,6 +409,27 @@ typedef struct {
 	int level;			/* ambient level (r.adepth) */
 } Ox9AmbRequest;
 
+/* Photon maps (pmapkdt.c): the kd-tree as Radiance builds it, a balanced
+ * tree in heap order (node n at index n - 1, children 2n and 2n + 1). */
+typedef struct {
+	float3 pos;
+	float3 flux;		/* decoded from the stored RGBE */
+	unsigned int bits;	/* normal x, y, z as signed bytes in bits 0-23 (x first), kd
+						 * discriminator in bits 24-25, caustic flag in bit 26 */
+} Ox9Photon;
+
+#define OX9_PMAP_DENSITY	1	/* photonDensity(): global and caustic maps */
+#define OX9_PMAP_PRECOMP	2	/* photonPreCompDensity() */
+#define OX9_PMAP_QMAX		1025	/* largest search queue (bandwidth + 1) */
+
+typedef struct {
+	const Ox9Photon *photons;	/* NULL: none */
+	unsigned int count;
+	int type;			/* OX9_PMAP_* */
+	int qlen;			/* search queue length: bandwidth + 1 */
+	float maxdist2;		/* search radius squared (maxDist0 at the first lookup) */
+} Ox9PhotonMap;
+
 /* One hemisphere sample of a record being made (AMBSAMP). */
 typedef struct {
 	float3 v;			/* sample radiance */
@@ -481,6 +502,11 @@ typedef struct {
 	float srcsizerat;			/* -ds */
 	float3 ambval;				/* -av, adjusted as ambient.c does without an ambient calculation */
 	float3 mist_amb;			/* -av as given: rayparticipate()'s ambient in-scattering */
+	Ox9PhotonMap pmap_amb;		/* ambPmap(): the precomputed or else the global photon map */
+	Ox9PhotonMap pmap_caustic;	/* ambPmapCaustic() */
+	int pmap_on;				/* photonMapping: ambient paths are in the photon maps */
+	int pmap_srcskip;			/* srcRayInPmap(): sources reached through glass are in them too */
+	float pmap_cusize;			/* find1Photon()'s search radius "squared" (thescene.cusize) */
 	float3 cext;				/* -me cextinction */
 	float3 albedo;				/* -ma salbedo */
 	float gecc;					/* -mg seccg */

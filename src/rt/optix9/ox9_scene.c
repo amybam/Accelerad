@@ -1615,6 +1615,75 @@ static void uploadArray(Ox9Buffer *buf, const Ox9Array *a)
 		ox9BufferClear(buf);
 }
 
+/* ---- Photon maps ---- */
+
+/* Copy the kd-tree of photon map pm (as loaded, in heap order) to the GPU. */
+static void uploadPhotonMap(Ox9Buffer *buf, Ox9PhotonMap *x, const PhotonMap *pm, int type)
+{
+	Ox9Photon *h;
+	unsigned long i, n;
+
+	memset(x, 0, sizeof(*x));
+	if (!pm || !(n = pm->numPhotons))
+		return;
+	h = (Ox9Photon *)malloc(n * sizeof(Ox9Photon));
+	if (!h)
+		error(SYSTEM, "out of memory for photon map on the GPU");
+	for (i = 0; i < n; i++) {
+		const Photon *p = (const Photon *)pm->store.nodes + i;
+		COLOR c;
+		getPhotonFlux(p, c);
+		h[i].pos.x = p->pos[0];
+		h[i].pos.y = p->pos[1];
+		h[i].pos.z = p->pos[2];
+		h[i].flux.x = colval(c, RED);
+		h[i].flux.y = colval(c, GRN);
+		h[i].flux.z = colval(c, BLU);
+		h[i].bits = (unsigned int)(unsigned char)p->norm[0] | (unsigned int)(unsigned char)p->norm[1] << 8 |
+			(unsigned int)(unsigned char)p->norm[2] << 16 | (unsigned int)(p->discr & 3) << 24 |
+			(unsigned int)(p->caustic & 1) << 26;
+	}
+	ox9BufferCreate(buf, sizeof(Ox9Photon), n);
+	ox9BufferUpload(buf, h);
+	free(h);
+	x->photons = (const Ox9Photon *)buf->ptr;
+	x->count = (unsigned int)n;
+	x->type = type;
+	if (type == OX9_PMAP_DENSITY) {	/* findPhotons()'s first search radius */
+		const unsigned int len = pm->maxGather + 1;
+		x->qlen = len > OX9_PMAP_QMAX ? OX9_PMAP_QMAX : (int)len;
+		if (len > OX9_PMAP_QMAX) {
+			sprintf(errmsg, "photon map bandwidth reduced to %d on the GPU", OX9_PMAP_QMAX - 1);
+			error(WARNING, errmsg);
+		}
+		if (pm->minGather != pm->maxGather)
+			error(WARNING, "no photon map bias compensation on the GPU; "
+				"using the larger bandwidth");
+		x->maxdist2 = maxDistFix > 0 ? (float)(maxDistFix * maxDistFix) :
+			(float)(100.0 * len * pm->CoGdist / pm->numPhotons);	/* PMAP_MAXDIST_COEFF */
+	}
+}
+
+/* ambPmap() uses the precomputed or else the global map, ambPmapCaustic()
+ * the caustic one; the other kinds are not handled. */
+static void uploadPhotonMaps(Ox9Scene *scene)
+{
+	const PhotonMap *amb = preCompPmap ? preCompPmap : globalPmap;
+	if (contribPmap || volumePmap || directPmap)
+		error(WARNING, "the OptiX 9 backend does not use contribution, volume or "
+			"direct photon maps; use -g- for them");
+	if (contribPmap) {		/* it would take precedence over the others */
+		memset(scene->pmaps, 0, sizeof(scene->pmaps));
+		scene->pmap_on = scene->pmap_srcskip = 0;
+		return;
+	}
+	uploadPhotonMap(&scene->pmap_photons[0], &scene->pmaps[0], amb,
+		amb == preCompPmap ? OX9_PMAP_PRECOMP : OX9_PMAP_DENSITY);
+	uploadPhotonMap(&scene->pmap_photons[1], &scene->pmaps[1], causticPmap, OX9_PMAP_DENSITY);
+	scene->pmap_on = photonMapping;
+	scene->pmap_srcskip = (globalPmap && ambounce < 0) || causticPmap;
+}
+
 void ox9SceneBuild(Ox9Context *ctx, Ox9Scene *scene)
 {
 	Ox9SceneBuild b;
@@ -1824,10 +1893,16 @@ void ox9SceneBuild(Ox9Context *ctx, Ox9Scene *scene)
 	free(b.func_of);
 	free(b.obj_of);
 	free(b.srcmist);
+	uploadPhotonMaps(scene);
 }
 
 void ox9SceneParams(const Ox9Scene *scene, Ox9LaunchParams *params)
 {
+	params->pmap_amb = scene->pmaps[0];
+	params->pmap_caustic = scene->pmaps[1];
+	params->pmap_on = scene->pmap_on;
+	params->pmap_srcskip = scene->pmap_srcskip;
+	params->pmap_cusize = (float)thescene.cusize;
 	params->top = scene->top;
 	params->objects = (const Ox9Object *)scene->objects.ptr;
 	params->tri_obj = (const int *)scene->tri_obj.ptr;
@@ -1906,9 +1981,6 @@ void ox9SettingsParams(Ox9LaunchParams *params)
 
 void ox9CheckSettings(void)
 {
-	if (photonMapping)
-		error(WARNING, "the OptiX 9 backend does not use photon maps (-ap); "
-			"use -g- for them");
 	if (ambounce > 0 && ambdiv > 0) {
 		if (ambssamp > 0 && ambacc <= FTINY)
 			error(WARNING, "the OptiX 9 backend super-samples only irradiance cache "
@@ -1953,6 +2025,8 @@ void ox9SceneFree(Ox9Scene *scene)
 	ox9BufferFree(&scene->instances);
 	ox9BufferFree(&scene->placements);
 	ox9BufferFree(&scene->vattr);
+	ox9BufferFree(&scene->pmap_photons[0]);
+	ox9BufferFree(&scene->pmap_photons[1]);
 	free(scene->hit_ro);
 	scene->hit_ro = NULL;
 	if (scene->gas_bufs) {

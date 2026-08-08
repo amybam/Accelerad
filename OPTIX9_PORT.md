@@ -21,7 +21,8 @@ OptiX SDK 9.0 and CUDA 13.2), which current drivers support.
 | P8 | Meshes, instances, `.cal` patterns and textures, `*func` and anisotropic materials, dielectric, antimatter, rtrace first-hit outputs | **done** |
 | P9 | Data arrays, pictures and text (`*data`, `*pict`, `*text`), `plasdata`/`metdata`/`transdata`, ambient files (`-af`) | **done** |
 | P10 | `BSDF` and `aBSDF` materials (Klems matrices and tensor trees) | **done** |
-| P11 | Participating media (`-me`, `-ma`, `-mg`, `-ms`, `mist`), `prism1`/`prism2`, `ashik2`, `-as` for cache records | **done**; photon maps (`-ap`, `-am`) left for a phase of their own |
+| P11 | Participating media (`-me`, `-ma`, `-mg`, `-ms`, `mist`), `prism1`/`prism2`, `ashik2`, `-as` for cache records | **done** |
+| P12 | Photon maps (`-ap`, `-am`): global, precomputed and caustic | **done**; contribution, volume and direct maps stay on the CPU |
 
 `rtrace -g+` computes direct lighting (`-ab 0`) on the GPU and matches `-g-`
 to about 1e-6 relative. With
@@ -264,7 +265,26 @@ difference and super-samples as intended. Like-for-like comparisons need
 a scene where no ambient sample is black,
 where totals agree within 0.1%. With `-aa 0`, `-as` is still ignored.
 
-Not handled: photon maps (`-ap`, `-am`). Ambient
+Photon maps (P12, `-ap`, `-am`): global, precomputed and caustic maps
+made by `mkpmap` are loaded as Radiance loads them, and their kd-trees are
+copied to the GPU unchanged (balanced, in heap order). Lookups walk the
+tree with a stack in `kdT_FindNearest()`'s order, with the same normal test,
+and estimate density as `photonDensity()` (k nearest, radius between the two
+furthest) or `photonPreCompDensity()` (the nearest photon within the scene
+cube size). `ambPmap()`, `ambPmapCaustic()`, `rayorigin()`'s rules,
+`ambRayInPmap()` (specular direct terms and refraction skipped on ambient
+paths) and `srcRayInPmap()` follow the CPU. Lookups at `-ab -1` match the CPU
+point by point; final gathering agrees in totals (within 0.3% on a sample scene), and `rtrace` is about 150 times as fast, `rpict` about 20 times.
+Differences: without `-am`, Radiance shrinks the search radius by 10% every
+1000 lookups and grows it again after short lookups; the GPU keeps the first
+radius, so in sparse regions it may gather a few more photons. Bias
+compensation (a bandwidth range such as `-ap g.gpm 50 200`) is not done:
+the GPU uses the larger bandwidth (with a warning), at most 1024.
+Contribution, volume and direct photon maps are not handled: with any of
+them the GPU warns, and with a contribution map it ignores all photon maps;
+use `-g-` for them.
+
+Not handled otherwise: ambient
 records are made in launches of their own, so their rays start in the
 global medium and outside any clip set (only scenes with mists, dielectric
 media or antimatter at ambient sample points are affected). Random sampling (rough
