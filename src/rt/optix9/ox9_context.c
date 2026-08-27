@@ -8,6 +8,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <pthread.h>
+#include <unistd.h>
+#include <sys/time.h>
+#endif
 
 #include "rtio.h"
 #include "paths.h"		/* R_OK for getpath() */
@@ -62,10 +70,11 @@ static void flushLog(const char *what)
 
 static void logCallback(unsigned int level, const char *tag, const char *message, void *cbdata)
 {
-	if (erract[WARNING].pf && message && *message) {
+	if (erract[WARNING].pf && message && *message) {	/* may run on several compile threads */
+		char msg[2048];
 		const size_t n = strlen(message);
-		snprintf(ox9_msg, sizeof(ox9_msg), "OptiX [%u][%s]: %s%s", level, tag, message, message[n - 1] == '\n' ? "" : "\n");
-		(*erract[WARNING].pf)(ox9_msg);
+		snprintf(msg, sizeof(msg), "OptiX [%u][%s]: %s%s", level, tag, message, message[n - 1] == '\n' ? "" : "\n");
+		(*erract[WARNING].pf)(msg);
 	}
 }
 
@@ -104,6 +113,9 @@ void ox9CreateContext(Ox9Context *ctx)
 	options.logCallbackLevel = optix_verbosity > 0 ? 4 : 2;	/* 2 = errors and warnings */
 #ifdef ACCELERAD_DEBUG
 	options.validationMode = OPTIX_DEVICE_CONTEXT_VALIDATION_MODE_ALL;
+#else
+	if (getenv("ACCELERAD_OPTIX_VALIDATE"))
+		options.validationMode = OPTIX_DEVICE_CONTEXT_VALIDATION_MODE_ALL;
 #endif
 	OX9_CHECK(optixDeviceContextCreate(0, &options, &ctx->optix));	/* 0 = current CUDA context */
 	OX9_CHECK(optixDeviceContextGetProperty(ctx->optix, OPTIX_DEVICE_PROPERTY_RTCORE_VERSION,
@@ -201,6 +213,11 @@ void ox9PipelineInit(Ox9Pipeline *p, Ox9Context *ctx, size_t record_data_size)
 	p->module_options.optLevel = OPTIX_COMPILE_OPTIMIZATION_DEFAULT;
 	p->module_options.debugLevel = OPTIX_COMPILE_DEBUG_LEVEL_MINIMAL;
 #endif
+	{	/* ACCELERAD_OPTIX_OPT=0..3 overrides the optimization level */
+		const char *opt = getenv("ACCELERAD_OPTIX_OPT");
+		if (opt && *opt >= '0' && *opt <= '3')
+			p->module_options.optLevel = (OptixCompileOptimizationLevel)(OPTIX_COMPILE_OPTIMIZATION_LEVEL_0 + (*opt - '0'));
+	}
 
 	p->compile_options.usesMotionBlur = 0;
 	p->compile_options.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_ANY;
@@ -242,6 +259,194 @@ static char *readFile(const char *path, size_t *length)
 	return data;
 }
 
+/* ---- Parallel module compilation ----
+ * optixModuleCreateWithTasks() splits the compile into tasks that may spawn
+ * more; a pool of threads (one per logical processor) runs them. The
+ * calling thread waits and, if the compile is not cached and takes a
+ * while, says so once. */
+
+#define OX9_TASK_SPAWN	64	/* most new tasks per optixTaskExecute() */
+
+typedef struct {
+	OptixTask *queue;
+	int count, size;		/* queued tasks */
+	int running;			/* tasks being executed */
+	int failed;
+#ifdef _WIN32
+	CRITICAL_SECTION lock;
+	CONDITION_VARIABLE cond;
+#else
+	pthread_mutex_t lock;
+	pthread_cond_t cond;
+#endif
+} Ox9TaskPool;
+
+#ifdef _WIN32
+#define POOL_LOCK(q)	EnterCriticalSection(&(q)->lock)
+#define POOL_UNLOCK(q)	LeaveCriticalSection(&(q)->lock)
+#define POOL_WAKE(q)	WakeAllConditionVariable(&(q)->cond)
+#define POOL_WAIT(q)	SleepConditionVariableCS(&(q)->cond, &(q)->lock, INFINITE)
+#else
+#define POOL_LOCK(q)	pthread_mutex_lock(&(q)->lock)
+#define POOL_UNLOCK(q)	pthread_mutex_unlock(&(q)->lock)
+#define POOL_WAKE(q)	pthread_cond_broadcast(&(q)->cond)
+#define POOL_WAIT(q)	pthread_cond_wait(&(q)->cond, &(q)->lock)
+#endif
+
+/* Wait on the pool for at most ms milliseconds (lock held). */
+static void poolWaitTimed(Ox9TaskPool *q, unsigned int ms)
+{
+#ifdef _WIN32
+	SleepConditionVariableCS(&q->cond, &q->lock, ms);
+#else
+	struct timeval now;
+	struct timespec until;
+	gettimeofday(&now, NULL);
+	until.tv_sec = now.tv_sec + ms / 1000;
+	until.tv_nsec = now.tv_usec * 1000L + (long)(ms % 1000) * 1000000L;
+	if (until.tv_nsec >= 1000000000L) {
+		until.tv_sec++;
+		until.tv_nsec -= 1000000000L;
+	}
+	pthread_cond_timedwait(&q->cond, &q->lock, &until);
+#endif
+}
+
+static void poolPush(Ox9TaskPool *q, const OptixTask *tasks, int n)
+{
+	if (q->count + n > q->size) {
+		int size = q->size ? q->size : 256;
+		OptixTask *grown;
+		while (size < q->count + n)
+			size *= 2;
+		grown = (OptixTask *)realloc(q->queue, size * sizeof(OptixTask));
+		if (!grown) {
+			q->failed = 1;
+			return;
+		}
+		q->queue = grown;
+		q->size = size;
+	}
+	memcpy(q->queue + q->count, tasks, n * sizeof(OptixTask));
+	q->count += n;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI poolWorker(LPVOID arg)
+#else
+static void *poolWorker(void *arg)
+#endif
+{
+	Ox9TaskPool *q = (Ox9TaskPool *)arg;
+	OptixTask spawned[OX9_TASK_SPAWN];
+	POOL_LOCK(q);
+	for ( ; ; ) {
+		OptixTask task;
+		unsigned int n = 0;
+		OptixResult r;
+		while (!q->count && q->running && !q->failed)
+			POOL_WAIT(q);
+		if (!q->count || q->failed)
+			break;		/* nothing queued and nothing running: done */
+		task = q->queue[--q->count];
+		q->running++;
+		POOL_UNLOCK(q);
+		r = optixTaskExecute(task, spawned, OX9_TASK_SPAWN, &n);
+		POOL_LOCK(q);
+		q->running--;
+		if (r != OPTIX_SUCCESS)
+			q->failed = 1;
+		else if (n)
+			poolPush(q, spawned, (int)n);
+		POOL_WAKE(q);
+	}
+	POOL_UNLOCK(q);
+	return 0;
+}
+
+static int processorCount(void)
+{
+	const char *env = getenv("ACCELERAD_COMPILE_THREADS");
+	int n;
+	if (env && (n = atoi(env)) > 0)
+		return n;
+#ifdef _WIN32
+	n = (int)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+#else
+	n = (int)sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+	return n < 1 ? 1 : n > 64 ? 64 : n;
+}
+
+/* Run the tasks of a module compile started with first; returns nonzero on
+ * failure. Prints a note if the compile takes more than a few seconds. */
+static int runCompileTasks(OptixTask first, const char *path)
+{
+	Ox9TaskPool q;
+	const int nthreads = processorCount();
+	const double t0 = ox9Seconds();
+	int i, started = 0, told = 0, failed;
+#ifdef _WIN32
+	HANDLE threads[64];
+	InitializeCriticalSection(&q.lock);
+	InitializeConditionVariable(&q.cond);
+#else
+	pthread_t threads[64];
+	pthread_mutex_init(&q.lock, NULL);
+	pthread_cond_init(&q.cond, NULL);
+#endif
+	q.queue = NULL;
+	q.count = q.size = q.running = q.failed = 0;
+	poolPush(&q, &first, 1);
+	for (i = 0; i < nthreads; i++) {
+#ifdef _WIN32
+		if ((threads[started] = CreateThread(NULL, 0, poolWorker, &q, 0, NULL)) != NULL)
+			started++;
+#else
+		if (!pthread_create(&threads[started], NULL, poolWorker, &q))
+			started++;
+#endif
+	}
+	if (!started)
+		poolWorker(&q);	/* no threads: compile here */
+	POOL_LOCK(&q);
+	while ((q.count || q.running) && !q.failed) {
+		poolWaitTimed(&q, 500);
+		if (!told && ox9Seconds() - t0 > 3.0 && (q.count || q.running) && !q.failed) {
+			told = 1;
+			POOL_UNLOCK(&q);
+			if (erract[WARNING].pf) {
+				snprintf(ox9_msg, sizeof(ox9_msg), "compiling GPU programs (%s) for this GPU and driver"
+					" on %d threads; this happens once after an install or driver update\n", path, started);
+				(*erract[WARNING].pf)(ox9_msg);
+			}
+			POOL_LOCK(&q);
+		}
+	}
+	POOL_UNLOCK(&q);
+	for (i = 0; i < started; i++) {
+#ifdef _WIN32
+		WaitForSingleObject(threads[i], INFINITE);
+		CloseHandle(threads[i]);
+#else
+		pthread_join(threads[i], NULL);
+#endif
+	}
+	failed = q.failed;
+	free(q.queue);
+#ifdef _WIN32
+	DeleteCriticalSection(&q.lock);
+#else
+	pthread_mutex_destroy(&q.lock);
+	pthread_cond_destroy(&q.cond);
+#endif
+	if (told && erract[WARNING].pf) {
+		snprintf(ox9_msg, sizeof(ox9_msg), "GPU programs compiled in %.0f s\n", ox9Seconds() - t0);
+		(*erract[WARNING].pf)(ox9_msg);
+	}
+	return failed;
+}
+
 OptixModule ox9LoadModule(Ox9Pipeline *p, const char *name)
 {
 	char file[256], path[1024];
@@ -253,15 +458,17 @@ OptixModule ox9LoadModule(Ox9Pipeline *p, const char *name)
 	if (p->module_count >= OX9_MAX_MODULES)
 		error(INTERNAL, "too many OptiX modules");
 
-	/* Prefer OptiX-IR, fall back to PTX. */
-	sprintf(file, "%s.optixir", name);
+	/* PTX (what the build makes; see src/rt/CMakeLists.txt), else OptiX-IR.
+	 * PTX first, so that an OptiX-IR file left from an older install does
+	 * not shadow it. */
+	sprintf(file, "%s.ptx", name);
 	fp = getpath(file, getenv("RAYPATH"), R_OK);
 	if (!fp) {
-		sprintf(file, "%s.ptx", name);
+		sprintf(file, "%s.optixir", name);
 		fp = getpath(file, getenv("RAYPATH"), R_OK);
 	}
 	if (!fp) {
-		snprintf(ox9_msg, sizeof(ox9_msg), "GPU program %s.optixir not found in RAYPATH (add Accelerad's lib folder to RAYPATH)", name);
+		snprintf(ox9_msg, sizeof(ox9_msg), "GPU program %s.ptx not found in RAYPATH (add Accelerad's lib folder to RAYPATH)", name);
 		error(SYSTEM, ox9_msg);
 	}
 	strncpy(path, fp, sizeof(path) - 1);
@@ -273,8 +480,29 @@ OptixModule ox9LoadModule(Ox9Pipeline *p, const char *name)
 
 	ox9_log[0] = '\0';
 	t = ox9Seconds();
-	OX9_CHECK(optixModuleCreate(p->ctx->optix, &p->module_options, &p->compile_options,
-		data, length, OX9_LOG_ARGS, &module));
+	{
+		OptixTask first;
+		OptixModuleCompileState state = OPTIX_MODULE_COMPILE_STATE_FAILED;
+		const char *tasks = getenv("ACCELERAD_COMPILE_TASKS");
+		if (tasks && *tasks == '0') {	/* one call, on this thread */
+			OX9_CHECK(optixModuleCreate(p->ctx->optix, &p->module_options, &p->compile_options,
+				data, length, OX9_LOG_ARGS, &module));
+			state = OPTIX_MODULE_COMPILE_STATE_COMPLETED;
+		} else {
+			OX9_CHECK(optixModuleCreateWithTasks(p->ctx->optix, &p->module_options, &p->compile_options,
+				data, length, OX9_LOG_ARGS, &module, &first));
+			OX9_CHECK(optixModuleGetCompilationState(module, &state));
+		}
+		if (state != OPTIX_MODULE_COMPILE_STATE_COMPLETED) {
+			runCompileTasks(first, path);
+			OX9_CHECK(optixModuleGetCompilationState(module, &state));
+		}
+		if (state != OPTIX_MODULE_COMPILE_STATE_COMPLETED) {
+			snprintf(ox9_msg, sizeof(ox9_msg), "cannot compile GPU program %s%s%s", path,
+				ox9_log[0] ? "\nlog: " : "", ox9_log);
+			error(INTERNAL, ox9_msg);
+		}
+	}
 	p->ctx->t_modules += ox9Seconds() - t;
 	flushLog(path);
 	free(data);
@@ -524,8 +752,12 @@ void ox9Launch(Ox9Pipeline *p, Ox9LaunchParams *params, unsigned int width, unsi
 
 	CUDA_CHECK(cudaMemcpy(&err, p->ctx->error, sizeof(err), cudaMemcpyDeviceToHost));
 	if (err.count) {
-		snprintf(ox9_msg, sizeof(ox9_msg), "%d GPU exception(s); first: %s (code %d) at launch index (%u, %u, %u)",
-			err.count, exceptionName(err.code), err.code, err.index[0], err.index[1], err.index[2]);
+		if (err.index[0] == 0xffffffffu)	/* recorded where the launch index is not known */
+			snprintf(ox9_msg, sizeof(ox9_msg), "%d GPU exception(s); first: %s (code %d)",
+				err.count, exceptionName(err.code), err.code);
+		else
+			snprintf(ox9_msg, sizeof(ox9_msg), "%d GPU exception(s); first: %s (code %d) at launch index (%u, %u, %u)",
+				err.count, exceptionName(err.code), err.code, err.index[0], err.index[1], err.index[2]);
 		error(INTERNAL, ox9_msg);
 	}
 }

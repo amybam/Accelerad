@@ -98,7 +98,7 @@ typedef struct {
  * the shader binding table (0 for header-only records). */
 void ox9PipelineInit(Ox9Pipeline *p, Ox9Context *ctx, size_t record_data_size);
 
-/* Load NAME.optixir (or, failing that, NAME.ptx) from RAYPATH. */
+/* Load NAME.ptx (or, failing that, NAME.optixir) from RAYPATH. */
 OptixModule ox9LoadModule(Ox9Pipeline *p, const char *name);
 
 void ox9SetRaygen(Ox9Pipeline *p, OptixModule m, const char *entry);

@@ -369,7 +369,7 @@ static __forceinline__ __device__ void ox9Push(Ox9Tracer &T, const Ox9Ray &r)
  * (which the caller applies to r's coefficient). A non-shadow ray in a
  * scattering medium also gets the ambient in-scattering added here and, if
  * it is in a mist with sources, an OX9_SCATTER entry for srcscatter(). */
-static __device__ float3 ox9Participate(Ox9Tracer &T, const Ox9Ray &r, float rot)
+static __device__ __noinline__ float3 ox9Participate(Ox9Tracer &T, const Ox9Ray &r, float rot)
 {
 	if ((r.kind != OX9_RAY) | (fmaxf(r.cext.x, fmaxf(r.cext.y, r.cext.z)) <= 1.0f / OX9_FHUGE))
 		return f3(1.0f);	/* no medium (rayirrad() has none either) */
@@ -594,7 +594,7 @@ static __device__ double ox9Frand3(long x, long y, long z)
 	return ox9Frand(17ul * (unsigned long)x + 23ul * (unsigned long)y + 29ul * (unsigned long)z);
 }
 
-static __device__ double ox9Fnoise3(const double x[3])
+static __device__ __noinline__ double ox9Fnoise3(const double x[3])
 {
 	long t[3], v[3], beg[3];
 	double fval[8], fc;
@@ -711,7 +711,7 @@ static __device__ double ox9Perlin(double x, double y, double z)
 
 /* A library function; sets err where calfunc.c's libfunc() reports a
  * domain or range error (the value is then 0). */
-static __device__ double ox9Lib(int id, const double *a, int n, bool &err)
+static __device__ __noinline__ double ox9Lib(int id, const double *a, int n, bool &err)
 {
 	double v;
 	switch (id) {
@@ -944,7 +944,7 @@ static __forceinline__ __device__ int ox9CalcStatus(int status)
 {
 	if (status < OX9_CALC_FAIL)
 		return status;
-	ox9RecordException(status - OX9_CALC_FAIL);
+	ox9RecordExceptionAnywhere(status - OX9_CALC_FAIL);
 	return OX9_CALC_FAIL;
 }
 
@@ -986,7 +986,7 @@ static __device__ int ox9EvalFunc(int fi, const Ox9Ray &r, const Ox9Surf &s, dou
  * its two neighbouring elements linearly (extrapolating one division, then
  * tapering off harmonically), so the recursion of data.c is a sum over the
  * corners of the cell. */
-static __device__ double ox9DataValue(int di, const double *pt)
+static __device__ __noinline__ double ox9DataValue(int di, const double *pt)
 {
 	const Ox9Data &d = params.data[di];
 	int idx[OX9_MAXDDIM];
@@ -1122,7 +1122,7 @@ static __device__ bool ox9InText(unsigned int to, const float3 &p)
 }
 
 /* The values of a pattern, texture or mixture (see Ox9Mod) into out[0..2]. */
-static __device__ int ox9SrcEval(int src, int func, int func2, int data, const Ox9Ray &r, const Ox9Surf &s, double *out)
+static __device__ __noinline__ int ox9SrcEval(int src, int func, int func2, int data, const Ox9Ray &r, const Ox9Surf &s, double *out)
 {
 	if (src == OX9_SRC_TEXT) {	/* do_text() */
 		float3 p = s.rop;
@@ -1189,7 +1189,7 @@ static __device__ void ox9ApplyMod(const Ox9Mod &md, const Ox9Ray &r, const Ox9S
 
 /* Apply list mi of patterns and textures to s.pcol and s.pert. A mixture of
  * two lists mixes their results (raymixture() without materials). */
-static __device__ void ox9ApplyMods(int mi, const Ox9Ray &r, Ox9Surf &s)
+static __device__ __noinline__ void ox9ApplyMods(int mi, const Ox9Ray &r, Ox9Surf &s)
 {
 	for (int guard = 0; mi >= 0 && guard < 256; guard++) {
 		const Ox9Mod &md = params.mods[mi];
@@ -1272,7 +1272,7 @@ static __device__ void ox9RunShadow(Ox9Tracer &T, int base);
 
 /* m_light(): light, illum, glow and spotlight. */
 /* Returns the alternate material to shade with instead, or -1 when done. */
-static __device__ int ox9ShadeLight(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m)
+static __device__ __noinline__ int ox9ShadeLight(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m)
 {
 	const bool shadow = r.crtype & OX9_SHADOW;
 	const bool glowlimit = m.type == OX9_MAT_GLOW && m.arg[3] >= -OX9_FTINY;
@@ -1505,7 +1505,7 @@ static __device__ bool ox9PartNext(Ox9PartIter &it, const float3 &rorg, Ox9Part 
 
 /* nextssamp() + srcray() for one partition: direction and solid angle of a
  * sample, or false to skip it. */
-static __device__ bool ox9SourceSample(Ox9Tracer &T, int sn, const Ox9Part &part, int np,
+static __device__ __noinline__ bool ox9SourceSample(Ox9Tracer &T, int sn, const Ox9Part &part, int np,
 	const float3 &rorg, float3 &dir, float &dom)
 {
 	const Ox9Source &srcp = params.sources[sn];
@@ -1994,7 +1994,7 @@ struct Ox9DirDat {
 };
 
 /* The coefficient of a source sample. */
-static __device__ float3 ox9DirCoef(const Ox9DirDat &d, const Ox9Ray &r, const Ox9Surf &s, const float3 &ldir, float dom,
+static __device__ __noinline__ float3 ox9DirCoef(const Ox9DirDat &d, const Ox9Ray &r, const Ox9Surf &s, const float3 &ldir, float dom,
 	Ox9Rng &rng)
 {
 	const bool pm = ox9AmbRayInPmap(r);
@@ -2636,7 +2636,7 @@ static __device__ void ox9AmbientSample(Ox9Tracer &T, const Ox9Ray &h, int at)
 }
 
 /* gaussamp(): sample rough specular reflection and transmission. */
-static __device__ void ox9GaussSamp(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf &s, const Ox9NormDat &np)
+static __device__ __noinline__ void ox9GaussSamp(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf &s, const Ox9NormDat &np)
 {
 	if ((np.specfl & (OX9_SP_REFL | OX9_SP_RBLT)) != OX9_SP_REFL &&
 			(np.specfl & (OX9_SP_TRAN | OX9_SP_TBLT)) != OX9_SP_TRAN)
@@ -2732,7 +2732,7 @@ static __device__ void ox9GaussSamp(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf
 
 /* The part of m_normal() shared with shadow rays: material data and the
  * specular transmitted ray. Returns false when shading is complete. */
-static __device__ bool ox9NormalBegin(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m, Ox9NormDat &nd)
+static __device__ __noinline__ bool ox9NormalBegin(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m, Ox9NormDat &nd)
 {
 	const bool shadow = r.crtype & OX9_SHADOW;
 	if (shadow && m.type != OX9_MAT_TRANS)
@@ -2806,7 +2806,7 @@ static __device__ bool ox9NormalBegin(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s,
 }
 
 /* m_normal(): plastic, metal and trans. */
-static __device__ void ox9ShadeNormal(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m, Ox9DirDat &dd)
+static __device__ __noinline__ void ox9ShadeNormal(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m, Ox9DirDat &dd)
 {
 	Ox9NormDat nd;
 	if (!ox9NormalBegin(T, r, s, m, nd))
@@ -2857,7 +2857,7 @@ static __device__ void ox9ShadeNormal(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s,
 }
 
 /* m_glass(): thin glass. arg[3] holds the refractive index. */
-static __device__ void ox9ShadeGlass(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m)
+static __device__ __noinline__ void ox9ShadeGlass(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m)
 {
 	if (ox9AmbRayInPmap(r))
 		return;		/* refracted ambient ray accounted for in photon map */
@@ -2935,7 +2935,7 @@ static __device__ void ox9ShadeGlass(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, 
 /* m_direct(): prism1 and prism2 send the ray on in the direction(s) their
  * function gives; a ray aimed at a virtual source only for that source's
  * projection. func returns coefficient and direction per projection. */
-static __device__ void ox9ShadeDirect(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m)
+static __device__ __noinline__ void ox9ShadeDirect(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m)
 {
 	const Ox9Source *src = r.rsrc >= 0 ? &params.sources[r.rsrc] : NULL;
 	if (src && src->obj != s.obj)
@@ -2986,7 +2986,7 @@ static __device__ void ox9ShadeDirect(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s,
 	}
 }
 
-static __device__ int ox9ShadeMirror(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m)
+static __device__ __noinline__ int ox9ShadeMirror(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m)
 {
 	const Ox9Source *src = r.rsrc >= 0 ? &params.sources[r.rsrc] : NULL;
 	const bool aimed_here = src && src->obj == s.obj;
@@ -3035,7 +3035,7 @@ static __device__ int ox9ShadeMirror(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, 
  * coefficients; they wait in a short list, as OptiX forbids recursion. */
 /* m_brdf2(): plasfunc, metfunc and transfunc. Shadow rays never get here
  * (they are always blocked). */
-static __device__ void ox9ShadeBrdf2(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m, Ox9DirDat &dd)
+static __device__ __noinline__ void ox9ShadeBrdf2(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m, Ox9DirDat &dd)
 {
 	if (s.rod < 0.0f) {		/* back side */
 		if (!params.backvis) {
@@ -3071,7 +3071,7 @@ static __device__ void ox9ShadeBrdf2(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, 
 
 /* m_brdf(): BRTDfunc. Shadow rays take the transmitted ray only. */
 template <bool SHADOW>
-static __device__ void ox9ShadeBrtdf(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m, Ox9DirDat &dd)
+static __device__ __noinline__ void ox9ShadeBrtdf(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m, Ox9DirDat &dd)
 {
 	Ox9BrdfDat nd;
 	nd.type = m.type;
@@ -3140,7 +3140,7 @@ static __device__ void ox9ShadeBrtdf(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, 
 }
 
 /* agaussamp(): sample the anisotropic Gaussian. */
-static __device__ void ox9AnisoSamp(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf &s, const Ox9AnisoDat &np)
+static __device__ __noinline__ void ox9AnisoSamp(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf &s, const Ox9AnisoDat &np)
 {
 	Ox9Ray sr;
 	for (int pass = 0; pass < 2; pass++) {
@@ -3213,7 +3213,7 @@ static __device__ void ox9AnisoSamp(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf
 }
 
 /* m_aniso(): plastic2, metal2 and trans2. Shadow rays never get here. */
-static __device__ void ox9ShadeAniso(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m, Ox9DirDat &dd)
+static __device__ __noinline__ void ox9ShadeAniso(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m, Ox9DirDat &dd)
 {
 	if (s.rod < 0.0f) {		/* back side */
 		if (!params.backvis) {
@@ -3291,7 +3291,7 @@ static __device__ void ox9ShadeAniso(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, 
 }
 
 /* ashiksamp(): sample the Ashikhmin-Shirley specular lobe. */
-static __device__ void ox9AshikSamp(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf &s, const Ox9AshikDat &np)
+static __device__ __noinline__ void ox9AshikSamp(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf &s, const Ox9AshikDat &np)
 {
 	Ox9Ray sr;
 	if (!ox9Spawn(T, r, s, OX9_SPECULAR, &np.scolor, sr))
@@ -3335,7 +3335,7 @@ static __device__ void ox9AshikSamp(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf
 }
 
 /* m_ashikhmin(): ashik2. Shadow rays never get here (it is opaque). */
-static __device__ void ox9ShadeAshik(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m, Ox9DirDat &dd)
+static __device__ __noinline__ void ox9ShadeAshik(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m, Ox9DirDat &dd)
 {
 	if (s.rod < 0.0f) {		/* back side */
 		if (!params.backvis) {
@@ -3547,7 +3547,7 @@ static __device__ __noinline__ void ox9BsdfSampDF(Ox9Tracer &T, const Ox9Ray &r,
 }
 
 template <bool SHADOW>
-static __device__ void ox9ShadeBsdf(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m, Ox9DirDat &dd)
+static __device__ __noinline__ void ox9ShadeBsdf(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, const Ox9Material &m, Ox9DirDat &dd)
 {
 	const bool hasthick = m.type == OX9_MAT_BSDF;
 	const bool hitfront = s.rod > 0.0f;
@@ -3662,7 +3662,7 @@ static __device__ void ox9ShadeBsdf(Ox9Tracer &T, const Ox9Ray &r, Ox9Surf &s, c
 	}
 }
 
-static __device__ void ox9ShadeDielectric(Ox9Tracer &T, Ox9Ray r, Ox9Surf &s, const Ox9Material &m, bool self)
+static __device__ __noinline__ void ox9ShadeDielectric(Ox9Tracer &T, Ox9Ray r, Ox9Surf &s, const Ox9Material &m, bool self)
 {
 	if (ox9AmbRayInPmap(r)) {	/* refracted ambient ray accounted for in photon map */
 		if (self)
@@ -3755,7 +3755,7 @@ static __device__ void ox9ShadeDielectric(Ox9Tracer &T, Ox9Ray r, Ox9Surf &s, co
  * after counting penetrations up the ray tree, but that test compares a ray
  * type with the RAYREFL mask, which never matches, so the CPU always
  * transfers the ray, as here. */
-static __device__ void ox9ShadeClip(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf &s, const Ox9Material &m)
+static __device__ __noinline__ void ox9ShadeClip(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf &s, const Ox9Material &m)
 {
 	Ox9Ray c;
 	if (ox9Spawn(T, r, s, OX9_TRANS, NULL, c)) {
@@ -3770,7 +3770,7 @@ static __device__ void ox9ShadeClip(Ox9Tracer &T, const Ox9Ray &r, const Ox9Surf
 
 /* m_mist(): the ray continues with the medium changed. func2 holds the
  * mist's bit (0 without a source list), func3 its number of real arguments. */
-static __device__ void ox9ShadeMist(Ox9Tracer &T, Ox9Ray r, Ox9Surf &s, const Ox9Material &m, bool self)
+static __device__ __noinline__ void ox9ShadeMist(Ox9Tracer &T, Ox9Ray r, Ox9Surf &s, const Ox9Material &m, bool self)
 {
 	const int nf = m.func3;
 	const unsigned int bit = (unsigned int)m.func2;
@@ -4272,7 +4272,7 @@ static __device__ float3 ox9AmbAxis(unsigned int rec, const float3 &nrm)
 
 /* ambsample(): sample k (row i = k / ns, column j) of record rec's
  * hemisphere. Returns false for launch indices past the record's samples. */
-static __device__ bool ox9AmbSampleRay(Ox9Tracer &T, unsigned int rec, unsigned int k, Ox9Ray &c, bool &ok)
+static __device__ __noinline__ bool ox9AmbSampleRay(Ox9Tracer &T, unsigned int rec, unsigned int k, Ox9Ray &c, bool &ok)
 {
 	const Ox9AmbRequest &q = params.amb_todo[rec];
 	float wt;
@@ -4429,7 +4429,7 @@ static __device__ void ox9AmbEigen(Ox9D3 uv[2], double ra[2], double hessian[3][
 }
 
 /* ambcorral(): potential light leak directions. */
-static __device__ unsigned int ox9AmbCorral(const Ox9AmbSample *sa, int ns, Ox9D3 rop, const Ox9D3 uv[2], double r0, double r1)
+static __device__ __noinline__ unsigned int ox9AmbCorral(const Ox9AmbSample *sa, int ns, Ox9D3 rop, const Ox9D3 uv[2], double r0, double r1)
 {
 	const double max_d = 1.0 / (params.minarad * params.ambacc + 0.001);
 	const double ang_res = 0.5 * OX9_PI_D / ns;
@@ -4470,7 +4470,7 @@ static __device__ unsigned int ox9AmbCorral(const Ox9AmbSample *sa, int ns, Ox9D
  * nearest vertex (back_ambval()). */
 /* ambsupersamp() planning for record rec: how many more samples each
  * division gets, from the differences between neighbours (getambdiffs()). */
-static __device__ void ox9AmbSuperPlan(unsigned int rec)
+static __device__ __noinline__ void ox9AmbSuperPlan(unsigned int rec)
 {
 	const Ox9AmbRequest &q = params.amb_todo[rec];
 	float wt;
@@ -4526,7 +4526,7 @@ static __device__ void ox9AmbSuperPlan(unsigned int rec)
 	}
 }
 
-static __device__ void ox9AmbRowSums(unsigned int i, unsigned int rec)
+static __device__ __noinline__ void ox9AmbRowSums(unsigned int i, unsigned int rec)
 {
 	const Ox9AmbRequest &q = params.amb_todo[rec];
 	float wt;
@@ -4589,7 +4589,7 @@ static __device__ void ox9AmbRowSums(unsigned int i, unsigned int rec)
 
 /* makeambient() and doambient() after sampling: one record from its row
  * sums (ox9AmbRowSums()) and samples. */
-static __device__ void ox9AmbReduce(unsigned int rec)
+static __device__ __noinline__ void ox9AmbReduce(unsigned int rec)
 {
 	const Ox9AmbRequest &q = params.amb_todo[rec];
 	Ox9AmbRecord &out = params.amb_out[rec];

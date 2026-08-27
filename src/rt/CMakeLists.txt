@@ -137,8 +137,13 @@ if(ACCELERAD_GPU STREQUAL "OPTIX9")
   if(NOT OptiX9_INCLUDE)
     message(FATAL_ERROR "OptiX SDK headers not found in ${OptiX9_INSTALL_DIR}/include; set OptiX9_INSTALL_DIR.")
   endif()
-  # OptiX-IR is compiled for a virtual architecture and JIT-compiled by the driver for the actual GPU.
-  set(ACCELERAD_CUDA_ARCH "sm_75" CACHE STRING "Lowest GPU architecture to support (OptiX-IR target).")
+  # PTX is compiled for a virtual architecture and JIT-compiled by OptiX for the actual GPU.
+  # PTX rather than OptiX-IR: with the large material and ambient functions
+  # kept out of line (__noinline__, which cut the first-run compile from
+  # about 7 minutes to about 10 s), OptiX 9.0 fails to link an OptiX-IR
+  # module (OPTIX_ERROR_PIPELINE_LINK_ERROR, no details) on driver 610.88,
+  # while the same code as PTX links.
+  set(ACCELERAD_CUDA_ARCH "sm_75" CACHE STRING "Lowest GPU architecture to support (PTX target).")
 
   set(OX9_DIR "${CMAKE_CURRENT_SOURCE_DIR}/optix9")
   set(OX9_DEVICE_HEADERS "${OX9_DIR}/ox9_params.h" "${OX9_DIR}/ox9_device.h" "${OX9_DIR}/ox9_radiance.cuh" "${OX9_DIR}/ox9_bsdf.cuh")
@@ -148,19 +153,19 @@ if(ACCELERAD_GPU STREQUAL "OPTIX9")
   set(OX9_IR_FILES)
   foreach(cu ${OX9_DEVICE_SOURCES})
     get_filename_component(ir_name "${cu}" NAME_WE)
-    set(ir_file "${CMAKE_BINARY_DIR}/lib/${ir_name}.optixir")
+    set(ir_file "${CMAKE_BINARY_DIR}/lib/${ir_name}.ptx")
     add_custom_command(OUTPUT "${ir_file}"
       COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/lib"
-      COMMAND "${CUDAToolkit_NVCC_EXECUTABLE}" -optix-ir "-arch=${ACCELERAD_CUDA_ARCH}" --use_fast_math -lineinfo
+      COMMAND "${CUDAToolkit_NVCC_EXECUTABLE}" -ptx "-arch=${ACCELERAD_CUDA_ARCH}" --use_fast_math -lineinfo
               -ccbin "${CMAKE_CXX_COMPILER}" "-I${OptiX9_INCLUDE}" "-I${OX9_DIR}"
               -o "${ir_file}" "${OX9_DIR}/${cu}"
       DEPENDS "${OX9_DIR}/${cu}" ${OX9_DEVICE_HEADERS}
-      COMMENT "Compiling OptiX-IR ${ir_name}.optixir"
+      COMMENT "Compiling PTX ${ir_name}.ptx"
       VERBATIM
     )
     list(APPEND OX9_IR_FILES "${ir_file}")
   endforeach()
-  add_custom_target(accelerad_optixir ALL DEPENDS ${OX9_IR_FILES})
+  add_custom_target(accelerad_device ALL DEPENDS ${OX9_IR_FILES})
 
   set(ACCELERAD_LIBRARY accelerad)
   add_library(${ACCELERAD_LIBRARY} optix9/ox9_context.c optix9/ox9_scene.c optix9/ox9_ambient.c optix9/ox9_util.c
@@ -176,7 +181,7 @@ if(ACCELERAD_GPU STREQUAL "OPTIX9")
   else()
     target_link_libraries(${ACCELERAD_LIBRARY} PUBLIC ${CMAKE_DL_LIBS})
   endif()
-  add_dependencies(${ACCELERAD_LIBRARY} accelerad_optixir)
+  add_dependencies(${ACCELERAD_LIBRARY} accelerad_device)
 
   set(ACCELERAD_rtrace_files optix9/ox9_rtrace.c)
   set(ACCELERAD_rpict_files optix9/ox9_rpict.c)

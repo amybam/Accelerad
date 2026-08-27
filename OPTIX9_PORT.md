@@ -311,7 +311,7 @@ CMake options:
 | `OptiX9_INSTALL_DIR` | `C:/ProgramData/NVIDIA Corporation/OptiX SDK 9.0.0` | OptiX SDK location (headers only) |
 | `ACCELERAD_CUDA_ARCH` | `sm_75` | lowest GPU architecture; the driver JIT-compiles OptiX-IR for the actual GPU |
 
-Device programs are compiled to `build/lib/*.optixir`; keep that folder on
+Device programs are compiled to `build/lib/*.ptx`; keep that folder on
 `RAYPATH` (it also holds Radiance's `.cal` files). `-gv 1` prints OptiX
 device, compiler and cache messages, and at the end a timing line:
 
@@ -325,11 +325,32 @@ rounds, and the time spent in each kind of cache launch.
 The first run after a new build or a driver update compiles the device
 programs for the GPU ("GPU programs" in the timing line); OptiX keeps the
 result in its disk cache (`%LOCALAPPDATA%\NVIDIA\OptixCache`), so later
-runs take 0.03 s. That cold compile has grown with the device code: about
-30 s when this note was first written, about 3 minutes after P9, about 4.5 minutes after P10 and about 6 to 7 minutes after P11 (RTX
-5070, driver 610.88; one CPU core busy meanwhile). Benchmarks should report
-the cold run separately, and a release should warm the cache once after
-installation.
+runs take 0.03 s. That cold compile had grown with the device code to
+about 7 minutes after P12 (442 s on an RTX 5070, driver 610.88), because
+OptiX inlined nearly everything into the ray generation program, twice for
+the shading code (radiance and shadow rays). The material shaders, pattern
+and texture evaluation, source functions, sampling routines and irradiance
+cache reduction are now `__noinline__` functions: each is compiled once,
+and OptiX compiles them in parallel (`optixModuleCreateWithTasks()`, one
+thread per logical processor). The cold compile now takes about 11 s, and
+rendering got faster as well (`-ab 2` rtrace 1.7 times, rcontrib 1.8 times,
+rpict 1.8 times). If the compile takes more than 3 s, the programs say
+so ("compiling GPU programs ... this happens once after an install or
+driver update") and report its time.
+
+Device code is PTX, not OptiX-IR: with these functions kept out of line,
+OptiX 9.0 fails to link the OptiX-IR module (`OPTIX_ERROR_PIPELINE_LINK_ERROR`
+without details, at any optimization level and also without parallel
+compilation), while the same code as PTX links. Non-inlined functions may
+not call `optixTrace()` or OptiX functions such as `optixGetLaunchIndex()`
+(OptiX inlines them again, with a note in the `-gv` log); `.cal` failures
+are therefore reported without the launch index.
+
+Environment variables for tuning: `ACCELERAD_COMPILE_THREADS` (threads for
+the compile), `ACCELERAD_COMPILE_TASKS=0` (compile in one call),
+`ACCELERAD_OPTIX_OPT=0`..`3` (OptiX optimization level) and
+`ACCELERAD_OPTIX_VALIDATE` (OptiX validation mode). `OPTIX_CACHE_MAXSIZE=0`
+turns off OptiX's disk cache, to time a cold compile.
 
 ## Packaging
 
@@ -346,7 +367,7 @@ cmake --install build --config Release --component accelerad --prefix C:\Acceler
 | `bin/accelerad_rtrace.exe`, `accelerad_rpict.exe`, `accelerad_rcontrib.exe` | the GPU tools (`-g-` runs Radiance's CPU code) |
 | `bin/accelerad_rfluxmtx.exe` | rfluxmtx that runs `accelerad_rcontrib` when that is on the `PATH`, else `rcontrib` |
 | `bin/accelerad_genBSDF.pl` | genBSDF that runs `accelerad_rfluxmtx` (needs Perl with File::Which; without it genBSDF calls plain `rfluxmtx`) |
-| `lib/` | `ox9_rtrace.optixir` and Radiance's `.cal`, `.fmt` and data files |
+| `lib/` | `ox9_rtrace.ptx` and Radiance's `.cal`, `.fmt` and data files |
 | `License.txt`, `OPTIX9_PORT.md` | |
 
 Every other Radiance program (oconv, gendaylit, ...) comes from a Radiance

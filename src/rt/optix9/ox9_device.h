@@ -35,6 +35,17 @@ static __forceinline__ __device__ float ox9RayStart(const float3 &origin)
 	return OX9_RAY_START * fmaxf(1.0f, len);
 }
 
+/* Record the first exception of a launch without its launch index: for
+ * code outside the inlined trace path (non-inlined functions may not call
+ * optixGetLaunchIndex(), and OptiX would inline them again). */
+static __forceinline__ __device__ void ox9RecordExceptionAnywhere(int code)
+{
+	if (atomicAdd(&params.error->count, 1) == 0) {
+		params.error->code = code;
+		params.error->index[0] = params.error->index[1] = params.error->index[2] = 0xffffffffu;
+	}
+}
+
 /* Record the first exception of a launch for the host to report. */
 static __forceinline__ __device__ void ox9RecordException(int code)
 {

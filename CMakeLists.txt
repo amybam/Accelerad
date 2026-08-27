@@ -160,7 +160,7 @@ install(DIRECTORY "${CMAKE_BINARY_DIR}/lib/"
   PATTERN "CMakeLists.txt" EXCLUDE
 )
 if(ACCELERAD_GPU STREQUAL "OPTIX9")
-  # The Accelerad package's lib: device code (*.optixir) and Radiance's .cal
+  # The Accelerad package's lib: device code (*.ptx) and Radiance's .cal
   # files. Users put it first on RAYPATH.
   install(DIRECTORY "${CMAKE_BINARY_DIR}/lib/"
     DESTINATION "lib"
