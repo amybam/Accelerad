@@ -88,7 +88,7 @@ load_plat.combine_instpaths(env)
 # accept license
 if ((not env['SKIP']
 			or env['SKIP'].strip().lower() in (0,'0','n','no','false',None))
-		and not '-c' in sys.argv and not 'test' in sys.argv):
+		and not '-c' in sys.argv):
 	from build_utils import copyright
 	copyright.show_license()
 	testenv['SKIP'] = '1'
@@ -108,25 +108,21 @@ print()
 
 # Bring in all the actual things to build
 Export('env')
-if 'test' in sys.argv:
-	SConscript(os.path.join('test', 'SConscript'))
-	
-else:
-	SConscript(os.path.join('src', 'common', 'SConscript'),
-			variant_dir=os.path.join(env['RAD_BUILDOBJ'],'common'), duplicate=0)
-	post_common_setup(env)
-	dirs = Split('''meta cv gen ot rt px hd util cal''')
-	if os.path.isfile('src/winimage/SConscript'):
-		dirs.append('winimage')
-	if os.path.isfile('src/winrview/SConscript'):
-		dirs.append('winrview')
-	for d in dirs:
-		print(d)
-		SConscript(os.path.join('src', d, 'SConscript'),
-				variant_dir=os.path.join(env['RAD_BUILDOBJ'], d), duplicate=0)
+SConscript(os.path.join('src', 'common', 'SConscript'),
+		variant_dir=os.path.join(env['RAD_BUILDOBJ'],'common'), duplicate=0)
+post_common_setup(env)
+dirs = Split('''meta cv gen ot rt px hd util cal''')
+if os.path.isfile('src/winimage/SConscript'):
+	dirs.append('winimage')
+if os.path.isfile('src/winrview/SConscript'):
+	dirs.append('winrview')
+for d in dirs:
+	print(d)
+	SConscript(os.path.join('src', d, 'SConscript'),
+			variant_dir=os.path.join(env['RAD_BUILDOBJ'], d), duplicate=0)
 
-	if ' '.join(sys.argv[1:]).find('install') > -1:
-		shareinstall_setup(env)
+if ' '.join(sys.argv[1:]).find('install') > -1:
+	shareinstall_setup(env)
 
 Default('.')
 
@@ -136,7 +132,6 @@ env.Alias('rlibinstall', '$RAD_RLIBDIR')
 env.Alias('maninstall',  '$RAD_MANDIR')
 
 env.Alias('build',   ['$RAD_BUILDBIN']) #, '$RAD_BUILDRLIB'])
-env.Alias('test',    ['#test'])
 env.Alias('install', ['bininstall', 'rlibinstall', 'maninstall'])
 
 # vi: set ts=4 sw=4 :

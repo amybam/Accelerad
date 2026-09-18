@@ -62,7 +62,7 @@ case the SCons script is not on the system execution path. You may
 need to change this file to point to your actual Python installation.
 
 All build products are stored under "ray/scbuild/<platform>/", where
-they are then available for testing and installation.
+they are then available for installation.
 
 
 Configuration
@@ -134,34 +134,6 @@ you run repeated builds and installs, but only when something changes.
 
 Invoking SCons with the -H flag will display informtion about many other
 options, but you won't normally need any of those.
-
-
-Testing
--------
-
-Radiance comes with a (still very incomplete) test suite, which can be
-run by invoking
-
- $> scons test
-
-This executes a series of tests, each indicating success or failure.
-
-Testing via SCons will use the Radiance binaries in the
-"ray/scbuild/<platform>/bin" directory, where they are located after
-building but before installing, and the support files in "ray/lib/"
-or elsewhere in the source tree.
-However, it will not trigger a (re-)build if any of those files are out
-of date or missing. Instead, it will complain about failed tests because
-of missing executables and other files. You need to manually invoke
-building and testing runs one after the other to ensure that everything
-is where it should be.
-
-Users (that means you!) are invited to contribute more test cases.
-The goal is that eventually (almost) all Radiance functionality can be
-tested for compliance with the specification and/or expected results.
-
-See the file "ray/test/README.txt" for details about the testing framework
-and instructions on how to contribute test cases.
 
 
 Installation

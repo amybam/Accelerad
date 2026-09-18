@@ -23,9 +23,6 @@ if(GIT_FOUND)
   endif()
 endif()
 
-enable_testing()
-include(CTest)
-
 option(BUILD_SHARED_LIBS "Build radiance using shared libraries?" OFF)
 option(BUILD_HEADLESS "Build radiance without any GUI components?" OFF)
 option(BUILD_PABOPTO_UTILS "Build PABOpto Utilities?" OFF)
@@ -151,8 +148,6 @@ endif()
 
 add_subdirectory("src")
 
-set(test_dir "${CMAKE_CURRENT_SOURCE_DIR}/test/test data")
-
 add_subdirectory(resources)
 
 install(DIRECTORY "${CMAKE_BINARY_DIR}/lib/"
@@ -170,8 +165,6 @@ if(ACCELERAD_GPU STREQUAL "OPTIX9")
   install(FILES License.txt OPTIX9_PORT.md DESTINATION "." COMPONENT accelerad)
 endif()
 
-# copy make tests to build
-file(COPY test DESTINATION ${CMAKE_BINARY_DIR})
 
 
 include(InstallRequiredSystemLibraries)
